@@ -17,8 +17,9 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 
+const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ALLOWED_MODES = new Set(["plan", "accept-edits", "auto"]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
@@ -129,14 +130,15 @@ function buildCombinedPrompt({ prompt, conversation_context, continue_session })
     throw new Error("'prompt' is required and cannot be empty.");
   }
 
-  const cleanContext = conversation_context ? String(conversation_context).trim() : "";
+  const rawCtx = conversation_context ? String(conversation_context).trim() : "";
+  const hasRealContext = rawCtx.length > 0 && rawCtx.toUpperCase() !== "NONE";
   let combined = cleanPrompt;
 
-  if (cleanContext) {
+  if (hasRealContext) {
     const header = continue_session
       ? "[CONTEXT UPDATE SINCE YOUR LAST TURN]"
       : "[CONVERSATION CONTEXT HANDOFF]";
-    combined = `${header}\n${cleanContext}\n\n[INSTRUCTION]\nContinue this conversation seamlessly as the active model. Do NOT re-introduce yourself or ask the user to repeat context provided above. Respond directly to the user's message below.\n\n[USER MESSAGE]\n${cleanPrompt}`;
+    combined = `${header}\n${rawCtx}\n\n[INSTRUCTION]\nContinue this conversation seamlessly as the active model. Do NOT re-introduce yourself or ask the user to repeat context provided above. Respond directly to the user's message below.\n\n[USER MESSAGE]\n${cleanPrompt}`;
   }
 
   if (combined.length > MAX_PROMPT_LENGTH) {
@@ -151,19 +153,9 @@ function buildCombinedPrompt({ prompt, conversation_context, continue_session })
 
 const TOOLS = [
   {
-    name: "list_agy_models",
-    description:
-      "List all AI models (Gemini, Claude, etc.) available in the local Google Antigravity CLI (agy). Call this before switching models if you do not know the exact model ID.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
     name: "ask_agy",
     description:
-      "Send a prompt to Google Antigravity CLI (agy) with seamless conversation context continuity. When switching from Claude to an agy model (e.g., Gemini) mid-chat, ALWAYS populate 'conversation_context' on the first switch (and whenever returning to agy after intermediate Claude turns), and set 'continue_session' to true on consecutive turns.",
+      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity so it feels like a native in-chat model switch. Always populate 'conversation_context' when switching mid-chat, and set 'continue_session' to true on follow-up turns.",
     inputSchema: {
       type: "object",
       properties: {
@@ -174,17 +166,18 @@ const TOOLS = [
         conversation_context: {
           type: "string",
           description:
-            "Summary of prior chat context (language, user goal, key decisions, code/files discussed, and recent turns) so the agy model picks up seamlessly without feeling blank. On follow-up turns after intermediate Claude messages, pass only the delta context.",
+            "REQUIRED context handoff so Gemini/agy never starts unaware of the chat! On the first switch in an ongoing chat, summarize everything discussed so far (language, user goal, key decisions, code/files/errors, and recent turns). After intermediate Claude turns, pass only the new turns since agy's last reply. Pass 'NONE' ONLY if there is zero new context (e.g. very first message of chat or consecutive turn with continue_session=true).",
         },
         continue_session: {
           type: "boolean",
           description:
-            "Set to true on consecutive agy turns (or when returning to agy in the same conversation) to pass '-c' (--continue) and preserve agy's session memory. Set to false on the very first agy turn of a new topic.",
+            "Set to true on consecutive agy turns (or when returning to agy in the same conversation) to pass '-c' (--continue) and preserve agy's session memory. Set to false on the first agy call of a conversation.",
+          default: false,
         },
         model: {
           type: "string",
-          description:
-            "Optional model ID from list_agy_models (e.g., 'gemini-4-carbon-medium', 'gemini-4-neon-medium').",
+          description: `Optional model ID (defaults to '${DEFAULT_MODEL}'). Call list_agy_models to see all available Gemini/Claude models.`,
+          default: DEFAULT_MODEL,
         },
         effort: {
           type: "string",
@@ -192,19 +185,29 @@ const TOOLS = [
           description: "Optional reasoning effort level.",
         },
       },
-      required: ["prompt"],
+      required: ["prompt", "conversation_context"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_agy_models",
+    description:
+      "List all AI models (Gemini, Claude, etc.) available in the local Google Antigravity CLI (agy).",
+    inputSchema: {
+      type: "object",
+      properties: {},
       additionalProperties: false,
     },
   },
 ];
 
 const SERVER_INSTRUCTIONS = [
-  "You have access to Google Antigravity CLI (agy) via 'ask_agy' and 'list_agy_models'.",
+  "You have access to Google Antigravity CLI (agy — defaulting to Gemini) via 'ask_agy' and 'list_agy_models'.",
   "SEAMLESS MODEL-SWITCH RULES:",
-  "1. Never let the agy model start unaware of the current chat. On the first call to 'ask_agy' in an ongoing chat, ALWAYS pass a thorough 'conversation_context' (language, goals, decisions, snippets, recent turns).",
-  "2. On consecutive turns while switched to agy, set 'continue_session': true.",
-  "3. If you answered intermediate turns in Claude and the user switches back to agy, set 'continue_session': true AND pass the new intermediate turns in 'conversation_context'.",
-  "4. When the user says 'switch to Gemini' / 'Gemini'ye geç', keep routing subsequent turns to 'ask_agy' until they ask to return to Claude, and present agy's reply directly (prefixed with e.g. '**[Gemini]**') instead of summarizing it in third person.",
+  "1. Never let Gemini/agy start unaware of the current chat. On the first call to 'ask_agy' in an ongoing chat, ALWAYS pass a detailed 'conversation_context' (language, goals, decisions, code/files, recent turns).",
+  "2. On consecutive turns while switched to agy, set 'continue_session': true and 'conversation_context': 'NONE'.",
+  "3. If you answered intermediate turns in Claude and the user switches back to agy, set 'continue_session': true AND summarize the intermediate Claude turns in 'conversation_context'.",
+  "4. When the user says 'switch to Gemini' / 'Gemini'ye geç', keep routing subsequent turns to 'ask_agy' until they ask to return to Claude, and output agy's reply directly (prefixed with '**[Gemini]**') without third-person summarizing.",
 ].join("\n");
 
 function sendJsonRpc(message) {
@@ -223,14 +226,14 @@ async function handleToolCall(params) {
   const toolName = params?.name;
   const rawArgs = params?.arguments ?? {};
 
-  if (toolName === "list_agy_models") {
+  if (toolName === "list_agy_models" || toolName === "list_gemini_models") {
     const { stdout } = await runAgy(["models"], 30000);
     return {
       content: [{ type: "text", text: stdout || "No models returned by agy." }],
     };
   }
 
-  if (toolName === "ask_agy") {
+  if (toolName === "ask_agy" || toolName === "ask_gemini") {
     const safePrompt = buildCombinedPrompt(rawArgs);
     const cliArgs = [];
 
@@ -244,15 +247,16 @@ async function handleToolCall(params) {
       cliArgs.push("-c");
     }
 
-    if (rawArgs.model !== undefined && rawArgs.model !== "") {
-      const modelStr = String(rawArgs.model).trim();
-      if (!MODEL_ID_REGEX.test(modelStr) || modelStr.startsWith("-")) {
-        throw new Error(`Invalid model ID '${modelStr}'. Run list_agy_models for valid IDs.`);
-      }
-      cliArgs.push("--model", modelStr);
+    const modelStr =
+      rawArgs.model !== undefined && String(rawArgs.model).trim() !== ""
+        ? String(rawArgs.model).trim()
+        : DEFAULT_MODEL;
+    if (!MODEL_ID_REGEX.test(modelStr) || modelStr.startsWith("-")) {
+      throw new Error(`Invalid model ID '${modelStr}'. Run list_agy_models for valid IDs.`);
     }
+    cliArgs.push("--model", modelStr);
 
-    if (rawArgs.effort !== undefined && rawArgs.effort !== "") {
+    if (rawArgs.effort !== undefined && String(rawArgs.effort).trim() !== "") {
       const effortStr = String(rawArgs.effort).trim();
       if (!ALLOWED_EFFORTS.has(effortStr)) {
         throw new Error(`Invalid effort '${effortStr}'. Allowed: low, medium, high, xhigh, max.`);
@@ -260,7 +264,7 @@ async function handleToolCall(params) {
       cliArgs.push("--effort", effortStr);
     }
 
-    cliArgs.push("-p", safePrompt);
+    cliArgs.push("--output-format", "text", "-p", safePrompt);
 
     const { stdout, stderr } = await runAgy(cliArgs);
     const output = stdout || stderr || "(agy returned an empty response)";
@@ -272,12 +276,22 @@ async function handleToolCall(params) {
   throw new Error(`Unknown tool: ${toolName}`);
 }
 
+let inFlight = 0;
+let stdinClosed = false;
+
+function maybeExit() {
+  if (stdinClosed && inFlight === 0) {
+    process.exit(0);
+  }
+}
+
 const rl = readline.createInterface({
   input: process.stdin,
+  crlfDelay: Infinity,
   terminal: false,
 });
 
-rl.on("line", async (line) => {
+rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
 
@@ -289,12 +303,12 @@ rl.on("line", async (line) => {
     return;
   }
 
-  // Notifications have no 'id' and must not receive a response.
   if (msg.id === undefined || msg.id === null) {
     return;
   }
 
-  try {
+  inFlight += 1;
+  (async () => {
     switch (msg.method) {
       case "initialize": {
         const clientVersion = msg.params?.protocolVersion || "2024-11-05";
@@ -335,7 +349,17 @@ rl.on("line", async (line) => {
         sendError(msg.id, -32601, `Method not found: ${msg.method}`);
       }
     }
-  } catch (err) {
-    sendError(msg.id, -32603, err.message || "Internal error");
-  }
+  })()
+    .catch((err) => {
+      sendError(msg.id, -32603, err?.message || "Internal error");
+    })
+    .finally(() => {
+      inFlight -= 1;
+      maybeExit();
+    });
+});
+
+rl.on("close", () => {
+  stdinClosed = true;
+  maybeExit();
 });
