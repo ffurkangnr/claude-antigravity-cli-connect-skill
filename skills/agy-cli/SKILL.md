@@ -1,48 +1,92 @@
 ---
 name: agy-cli
-description: Delegate tasks to Google Antigravity CLI (agy) from Claude. Use when the user asks to run a task via Antigravity, agy, or an Antigravity-hosted model (Gemini, Claude, etc.).
+description: Seamlessly switch to or delegate tasks to Google Antigravity CLI (agy) models (Gemini, Claude, etc.) in both Claude Chat (via MCP) and Claude Code (via CLI) with zero conversation context loss.
 ---
 
-# Antigravity CLI (`agy`) Integration Skill
+# Antigravity CLI (`agy`) Seamless Model-Switch & Integration Skill
 
-Use this skill when the user wants to run prompts, coding tasks, or model queries through the local **Google Antigravity CLI (`agy`)**.
+Use this skill whenever the user wants to switch models (e.g., *"switch to Gemini"*, *"Gemini'ye geç"*, *"use agy"*) or run tasks through the local **Google Antigravity CLI (`agy`)**.
 
-## 1. Locate `agy`
+Your primary goal is **zero context loss**: switching to Gemini (or another `agy` model) mid-conversation MUST feel just like selecting a different model inside the same chat window. The `agy` model must never start unaware of prior messages, files, or decisions.
 
-First check if `agy` is on `PATH`. If not, check the default Windows install path:
-- Cross-platform: `agy --help`
-- Windows fallback: `"$env:LOCALAPPDATA\agy\bin\agy.exe" --help`
+---
 
-If `agy` is not installed or not authenticated, tell the user to install and sign in to Antigravity CLI first.
+## 1. Choose Execution Path (`Chat` MCP vs. `Code` Terminal)
 
-## 2. Discover Available Models
+1. **If MCP tools `ask_agy` and `list_agy_models` are available (Claude Desktop `Chat` or `Code` with MCP):**
+   - Prefer calling `list_agy_models` and `ask_agy` directly!
+   - Pass prior history in `conversation_context` and set `continue_session: true` on follow-up turns.
+2. **If only terminal/shell execution is available (Claude `Code` without MCP):**
+   - Locate `agy` on `PATH`, or fallback on Windows to `"$env:LOCALAPPDATA\agy\bin\agy.exe"`.
+   - Run `agy models` to discover model IDs and `agy -p ...` to send prompts.
 
-Before choosing a model (or if the user asks which models are available), run:
-```bash
-agy models
-```
+---
 
-## 3. Run Non-Interactive Tasks (`--print` / `-p`)
+## 2. Mandatory Context Continuity (Never Start Blank!)
 
-Always use `-p` (`--print`) when calling `agy` from Claude so it runs non-interactively and returns the output:
+**CRITICAL RULE:** Never pass only the user's latest message to `agy` when prior conversation exists in Claude. `agy` runs in a separate process and only knows what you hand off or what exists in its resumed (`-c` / `continue_session: true`) session.
 
-```bash
-agy -p "Your prompt here"
-```
+### Case A — First Turn Switching to `agy` in This Chat
+Pack the full conversation context:
+- **Language & Tone:** (e.g., Turkish, concise)
+- **Overall Goal:** What the user is building, debugging, or asking
+- **Key Decisions & Facts So Far:** Bullet summary of everything agreed or discovered
+- **Relevant Files / Code / Errors Discussed:** Paths, snippets, or outputs mentioned in chat
+- **Recent Turns Summary:** Brief User / Assistant summary of the last few turns
 
-### Useful Flags
-- **Select model:** `agy -p "..." --model <model-id>`
+*(With `ask_agy` MCP: pass this in `conversation_context` and set `continue_session: false`. With terminal CLI: prepend a `[CONVERSATION CONTEXT HANDOFF]` block before `[USER MESSAGE]`.)*
+
+### Case B — Consecutive Turns While Switched to `agy`
+- **With `ask_agy` MCP:** Set `continue_session: true` and pass `prompt` (keep the same `model`).
+- **With terminal CLI:** Pass `-c` (`--continue`) with the same `--model`.
+
+### Case C — Returning to `agy` After Intermediate Turns With Claude
+If the user switched back to Claude for some turns and then returns to `agy`:
+- **With `ask_agy` MCP:** Set `continue_session: true` AND pass a summary of the intermediate Claude turns in `conversation_context`.
+- **With terminal CLI:** Pass `-c` AND prepend `[CONTEXT UPDATE SINCE YOUR LAST TURN]` before `[USER MESSAGE]`.
+
+---
+
+## 3. Seamless "Model Switch" UX Rules
+
+1. **Sticky Mode Switch:** When the user says *"Gemini'ye geç"*, *"Gemini ile devam et"*, *"Switch to Gemini"*, etc., route the current turn **and every following turn** to `agy` until the user explicitly asks to return to Claude (e.g., *"Claude'a dön"*).
+2. **Direct Verbatim Output:** Do NOT summarize, paraphrase, or talk about `agy` in the third person (avoid *"I ran agy and Gemini said..."*). Output `agy`'s full response **directly**, prefixed only by a clean indicator such as `**[Gemini]**` so it feels native.
+
+---
+
+## 4. Terminal CLI Reference (For Claude `Code` Without MCP)
+
+Always pass multiline handoff prompts via a quoted variable/heredoc so quotes, code blocks, `$` characters, and Turkish characters never break shell parsing:
+
+- **Windows (PowerShell):**
+  ```powershell
+  $agy = if (Get-Command agy -ErrorAction SilentlyContinue) { "agy" } else { "$env:LOCALAPPDATA\agy\bin\agy.exe" }
+  $prompt = @'
+  <put full handoff + user message here>
+  '@
+  & $agy -p $prompt --model <model-id>
+  ```
+
+- **macOS / Linux (Bash):**
+  ```bash
+  PROMPT=$(cat <<'EOF'
+  <put full handoff + user message here>
+  EOF
+  )
+  agy -p "$PROMPT" --model <model-id>
+  ```
+
+### Useful CLI Flags
+- **Continue active `agy` session:** `-c` (`--continue`)
+- **Select model:** `--model <model-id>`
 - **Reasoning effort:** `--effort <low|medium|high|xhigh|max>`
-- **Execution mode:**
-  - `--mode plan` (read-only / planning)
-  - `--mode accept-edits` (apply file edits)
-  - `--mode auto` (autonomous execution)
-- **Continue last conversation:** `agy -c -p "Follow-up prompt"`
-- **Add workspace directory:** `--add-dir "/path/to/project"`
-- **Structured output:** `--output-format <text|json|stream-json>`
+- **Attach project directory:** `--add-dir "/path/to/project"`
+- **Execution mode:** `--mode plan` (default safe read-only), `--mode accept-edits`, `--mode auto`
 
-## 4. Safety Rules
+---
 
-- Default to read-only or `--mode plan` unless the user explicitly asks `agy` to modify files or run commands.
-- Never use `--dangerously-skip-permissions` unless the user explicitly requests it.
-- Never print, read, or commit credential files from `~/.gemini` or `~/.claude`.
+## 5. Safety Rules
+
+- Default to read-only / `--mode plan` unless the user explicitly asks `agy` to edit files or run commands.
+- Never pass `--dangerously-skip-permissions` unless explicitly requested by the user.
+- Never read, print, or commit credential files from `~/.gemini` or `~/.claude`.

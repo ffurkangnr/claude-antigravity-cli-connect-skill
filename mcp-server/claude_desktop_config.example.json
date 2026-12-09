@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "antigravity-agy": {
+      "command": "node",
+      "args": [
+        "C:/PATH/TO/claude-antigravity-cli-connect-skill/mcp-server/agy-mcp-server.mjs"
+      ]
+    }
+  }
+}
