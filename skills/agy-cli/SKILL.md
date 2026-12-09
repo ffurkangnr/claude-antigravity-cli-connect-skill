@@ -11,10 +11,10 @@ Your primary goal is **zero context loss, zero permission friction, and minimal 
 
 ---
 
-## 1. CRITICAL: Headless File & Command Permissions (`accept-edits` + `--sandbox`)
+## 1. CRITICAL: Headless File & Command Permissions (`ask_agy` v1.5.0)
 
-1. **Prefer MCP `ask_agy` whenever available!** `ask_agy` v1.4.0 ALREADY passes `--sandbox --mode accept-edits --settings '{"toolPermission":"proceed-in-sandbox"}' --add-dir <workspace_dir>`, which enables **both** file reading/writing AND safe OS-sandboxed terminal commands in headless mode without any user `settings.json` changes or `--dangerously-skip-permissions`!
-2. **NEVER use `--mode auto`!** On standard Antigravity accounts, `--mode auto` is unsupported and silently drops back to `default` mode (which auto-denies file writes in headless mode). Always use **`accept-edits`** for coding/file edits and **`plan`** for read-only Q&A!
+1. **Prefer MCP `ask_agy` whenever available!** `ask_agy` v1.5.0 ALREADY passes `--mode accept-edits`, `--add-dir <workspace_dir>`, and scoped developer-tool permissions (`python`, `node`, `git`, `ffmpeg`, `pytest`, `tsc`), so **both file reading/editing AND verification commands succeed in headless mode without any user `settings.json` edits or `--dangerously-skip-permissions`!**
+2. **NEVER use `--mode auto`!** On standard Antigravity accounts, `--mode auto` is unsupported and drops back to `default` mode. Always use **`accept-edits`** for coding/file edits and **`plan`** for read-only Q&A.
 3. **Always pass `workspace_dir`:** Pass the active project's exact absolute directory path in `workspace_dir` (e.g. `"C:/projects/my-app"`). Only pass `"NONE"` for pure chat with no local files.
 4. **Split Large Multi-File Edits:** If a task modifies multiple large files (e.g. 600–1000 lines each), split it into **one file per `ask_agy` call** (Step 1: backend file with `continue_session: false`; Step 2: frontend file with `continue_session: true`) so each turn finishes quickly without timing out!
 
@@ -36,10 +36,3 @@ Your primary goal is **zero context loss, zero permission friction, and minimal 
 3. **Sticky Native Output:**
    - Keep routing subsequent turns to `agy` until the user says *"Claude'a dön"*.
    - Relay `agy`'s output **directly** (prefixed with `**[Gemini]**`) without third-person summarizing.
-
----
-
-## 4. Direct Terminal CLI Fallback (Only If `ask_agy` MCP Is Unavailable)
-
-- **Windows (PowerShell — pipe via Node or pass exact JSON to `--settings`):**
-  Always include `--sandbox --mode accept-edits` and `--settings` with `{"toolPermission":"proceed-in-sandbox"}` plus `--add-dir "<project-root>"` (never `--mode auto` and never `--dangerously-skip-permissions`).

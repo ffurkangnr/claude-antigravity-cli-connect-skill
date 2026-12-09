@@ -1,82 +1,62 @@
 # Claude + Antigravity CLI (`agy`) Bridge (Chat MCP + Code Skill)
 
-Bu depo, **Claude Desktop (`Chat` ve `Code` sekmeleri)** ile **Claude Code** içerisinden yerel **Google Antigravity CLI (`agy`)** modellerine (Gemini vb.) **sohbet geçmişini kaybetmeden, tek pencerede model değiştiriyormuş gibi** geçiş yapabilmeniz için hazırlanmış tam entegrasyon paketidir.
+**Claude Desktop (`Chat` ve `Code` sekmeleri)** ile **Claude Code** içerisinden yerel **Google Antigravity CLI (`agy`)** modellerine (Gemini vb.) **sohbet geçmişini kaybetmeden, tek pencerede model değiştiriyormuş gibi** geçiş yapmanızı sağlayan açık kaynak köprü.
 
-Hem normal **Chat** sekmesi için **sıfır bağımlılıklı MCP sunucusu** (`mcp-server/agy-mcp-server.mjs`), hem de **Code** sekmesi için **Skill dosyası** (`skills/agy-cli/SKILL.md`) içerir.
+Hem normal **Chat** sekmesi için **sıfır bağımlılıklı MCP sunucusu** (`mcp-server/agy-mcp-server.mjs`), hem **Code** sekmesi için **Skill & global kural desteği** (`skills/agy-cli/SKILL.md`), hem de tek komutluk otomatik kurulum aracı (`install.mjs`) içerir.
 
 ---
 
-## Öne Çıkan Özellik: Bağlam Korumalı Model Geçişi (Zero Context Loss)
+## Neler Sağlar?
 
-1. **Otomatik Bağlam Aktarımı (Context Handoff):** Sohbetin ortasında *"Gemini'ye geç"* dediğinizde Claude, o ana kadarki konuşma özetini, alınan kararları, kod/dosya bağlamını ve son mesajları paketleyip `agy`'ye otomatik aktarır.
-2. **Kesintisiz Oturum Devamı (`-c` / `continue_session`):** Gemini'de kaldığınız sürece sonraki mesajlarınız aynı `agy` oturumu üzerinden devam eder; Gemini kendi hafızasını korur.
-3. **Çift Yönlü Senkronizasyon (Delta Sync):** Tekrar Claude'a dönüp birkaç mesaj konuştuktan sonra yeniden Gemini'ye geçerseniz, aradaki yeni konuşmalar da özetlenip mevcut `agy` oturumuna eklenir.
-4. **Doğrudan Yanıt Deneyimi:** Claude araya girip *"komutu çalıştırdım, şunu dedi"* diye özetlemek yerine, modelin yanıtını doğrudan (`**[Gemini]**` etiketiyle) size iletir.
+1. **Sıfır Bağlam Kaybı (Zero Context Loss):** Sohbetin ortasında *"Gemini'ye geç"* dediğinizde Claude, o ana kadarki konuşma özetini, kararları ve kod bağlamını otomatik paketleyip `agy`'ye aktarır; sonraki turlarda `-c` ile aynı oturumdan devam eder.
+2. **Başsız (Headless) Dosya Düzenleme & Doğrulama:** Proje klasörünüz içinde `--dangerously-skip-permissions` kullanmadan hem dosya okuma/yazma (`accept-edits`) hem de güvenli geliştirici komutları (`python`, `node`, `git`, `ffmpeg`, `pytest`, `tsc`) sorunsuz çalışır.
+3. **Maksimum Claude Token Tasarrufu:** Kod değişikliklerini doğrudan Gemini dosyaya uygular; hata olmadıkça Claude dosyaları tekrar baştan okuyup gereksiz token harcamaz.
+4. **Hem `Chat` Hem `Code` Desteği:** Claude Desktop'ın standart Windows, Microsoft Store (MSIX), macOS ve Linux kurulumlarını otomatik algılar.
 
-> **Not:** Bu entegrasyon Claude'un arka planda yerel `agy` aracını tetiklemesine dayanır; Claude'un aracı çağırabilmesi için aktif Claude kullanım kotası gerekir.
+> **Not:** Bu köprü Claude'un arka planda yerel `agy` aracını tetiklemesine dayanır; aracın çağrılabilmesi için aktif Claude kullanım kotası gerekir.
 
 ---
 
 ## Ön Koşullar
 
-- Bilgisayarınızda **Antigravity CLI (`agy`)** kurulu ve giriş yapılmış olmalı.
-- **Chat sekmesi (MCP)** için bilgisayarınızda **Node.js (v18+)** kurulu olmalı (hiçbir `npm install` gerekmez).
+- **Antigravity CLI (`agy`)** kurulu ve giriş yapılmış olmalı.
+- **Node.js (v18+)** kurulu olmalı (hiçbir `npm install` veya harici paket gerekmez).
 
 ---
 
-## Kurulum
+## Tek Komutla Kurulum (Önerilen)
 
-### 1. Claude Desktop — `Chat` Sekmesi İçin Kurulum (MCP Sunucusu)
+Depoyu indirin ve `install.mjs` betiğini çalıştırın:
 
-Normal **Chat** sekmesinin yerel `agy`'ye erişebilmesi için `mcp-server/agy-mcp-server.mjs` dosyasını Claude Desktop MCP ayarlarına ekleyin:
-
-1. Claude Desktop'ta **Settings → Developer → Edit Config** butonuna tıklayarak `claude_desktop_config.json` dosyasını açın.
-2. Dosyaya şu bloğu ekleyin (dosya yolunu bu repoyu indirdiğiniz klasöre göre güncelleyin):
-
-```json
-{
-  "mcpServers": {
-    "antigravity-agy": {
-      "command": "node",
-      "args": [
-        "C:/KLASOR_YOLU/claude-antigravity-cli-connect-skill/mcp-server/agy-mcp-server.mjs"
-      ]
-    }
-  }
-}
+```bash
+git clone https://github.com/ffurkangnr/claude-antigravity-cli-connect-skill.git
+cd claude-antigravity-cli-connect-skill
+node install.mjs
 ```
 
-3. Claude Desktop'ı tamamen kapatıp yeniden açın. Artık Chat sekmesinde `ask_agy` ve `list_agy_models` araçları otomatik aktif olur! *(İsteğe bağlı olarak `skills/agy-cli/SKILL.md` dosyasını Claude Desktop Project / Custom Skills kısmına da ekleyebilirsiniz.)*
+Kurulum betiği otomatik olarak:
+- MCP sunucusunu `~/.agy-mcp/server.mjs` konumuna kurar,
+- Bilgisayarınızdaki Claude Desktop (`claude_desktop_config.json` — Windows Store/MSIX dahil) ve Claude Code MCP ayarlarını yedek alarak günceller,
+- Global `SKILL.md` ve `~/.claude/CLAUDE.md` kurallarını tanımlar ve kendi kendine bağlantı testi yapar.
 
-### 2. Claude Desktop — `Code` Sekmesi / Claude Code İçin Kurulum (`SKILL.md`)
-
-`skills/agy-cli` klasörünü Claude'un global skill dizinine kopyalayın:
-
-- **Windows (PowerShell):**
-  ```powershell
-  Copy-Item -Recurse -Force .\skills\agy-cli "$env:USERPROFILE\.claude\skills\agy-cli"
-  ```
-- **macOS / Linux:**
-  ```bash
-  cp -r ./skills/agy-cli ~/.claude/skills/agy-cli
-  ```
+Kurulum bittikten sonra **Claude Desktop'ı tamamen kapatıp (`File → Exit` / `Quit`) yeniden açmanız** yeterlidir.
 
 ---
 
 ## Örnek Kullanım
 
-Kurulumdan sonra hem **Chat** hem **Code** sekmesinde sohbetin herhangi bir anında şunları diyebilirsiniz:
-- *"Gemini'ye geç ve az önce konuştuğumuz mimariyi değerlendir."*
-- *"Bundan sonra Gemini ile devam edelim."* (Siz *"Claude'a dön"* diyene kadar tüm mesajlar bağlam korunarak Gemini'ye gider.)
+Claude içinde (`Chat` veya `Code` fark etmeksizin) herhangi bir sohbetin ortasında:
+- *"Gemini'ye geç ve kaldığımız yerden devam et."*
+- *"Bu özelliği Gemini'ye yaptır."* (Dosyaları doğrudan Gemini düzenler ve doğrular.)
 - *"Antigravity (`agy`) içindeki mevcut modelleri listele."*
+- *"Claude'a dön."* (Tekrar Claude ile devam eder.)
 
 ---
 
 ## Güvenlik Mimarisi
 
-Bu depo açık kaynak (public) paylaşıma ve yerel kullanıma uygun olarak güvenlik öncelikli tasarlanmıştır:
-- **Sıfır Kişisel Veri / Anahtar:** Depoda hiçbir token, API anahtarı, oturum bilgisi veya kişisel bilgisayar yolu bulunmaz.
-- **Sıfır Harici Paket (`npm` bağımlılığı yok):** `agy-mcp-server.mjs` yalnızca yerleşik Node.js standart kütüphanelerini kullanır; üçüncü parti paket kaynaklı tedarik zinciri (supply-chain) riski yoktur.
-- **Ağ Portu Açmaz (`stdio`):** Sunucu dışarıya hiçbir HTTP/TCP portu açmaz; internetten veya yerel ağdan kimse bağlanamaz, yalnızca bilgisayarınızdaki Claude Desktop uygulaması konuşabilir.
-- **Komut Enjeksiyonu Koruması (`shell: false`):** İşletim sistemi kabuğu (`cmd` / `powershell` / `bash`) üzerinden komut çalıştırmaz ve parametreleri sıkı doğrulamadan geçirir.
-- **Varsayılan Güvenli Mod (`--mode plan`):** MCP sunucusu varsayılan olarak salt-okunur/planlama modunda çalışır ve `--dangerously-skip-permissions` bayrağına asla izin vermez.
+- **Sıfır Kişisel Veri / Anahtar:** Depoda hiçbir token, API anahtarı veya kişisel dosya yolu bulunmaz.
+- **Sıfır Harici Paket (`npm` bağımlılığı yok):** Yalnızca Node.js standart kütüphaneleri kullanılır; tedarik zinciri (supply-chain) riski yoktur.
+- **Ağ Portu Açmaz (`stdio`):** Dışarıya hiçbir HTTP/TCP portu açmaz; internetten veya yerel ağdan erişilemez.
+- **Komut Enjeksiyonu Koruması (`shell: false`):** İşletim sistemi kabuğu üzerinden metin birleştirme yapmaz.
+- **Kapsamlı İzin Sınırı (`Deny > Allow`):** Yalnızca belirtilen `workspace_dir` klasöründe çalışır, yıkıcı sistem komutlarını (`rm -rf`, `Remove-Item`, `format` vb.) açıkça reddeder ve `--dangerously-skip-permissions` bayrağını asla kullanmaz.
