@@ -7,7 +7,9 @@
  * - Local stdio transport only (opens zero network ports).
  * - Never invokes a shell (shell: false) — immune to shell/command injection.
  * - Strict allowlist validation on flags (model, effort, mode) and flag-prefix protection on prompts.
- * - Grants workspace access ONLY to the validated workspace_dir via cwd + --add-dir; never uses --dangerously-skip-permissions.
+ * - Runs agy inside the native OS terminal sandbox (--sandbox + toolPermission: proceed-in-sandbox)
+ *   scoped to workspace_dir (--add-dir), so headless ReadFile, EditFile, WriteFile, and sandboxed
+ *   verification commands work seamlessly WITHOUT ever using --dangerously-skip-permissions.
  */
 
 import { spawn } from "node:child_process";
@@ -17,17 +19,16 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "1.3.0";
+const SERVER_VERSION = "1.4.0";
 
 const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ALLOWED_MODES = new Set(["plan", "accept-edits", "auto"]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
 const MAX_PROMPT_LENGTH = 24000;
-const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 300000;
+const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 900000; // 15 minutes for large multi-file tasks
 
-// Track active workspace directory so we never resume (-c) a session rooted in a different folder
-// (which would cause headless ReadFile/EditFile soft-denials outside the old session's workspace).
+// Track active workspace directory so we never resume (-c) a session rooted in a different folder.
 let lastWorkspaceKey = null;
 
 function resolveAgyBinary() {
@@ -143,11 +144,16 @@ function buildCombinedPrompt({ prompt, conversation_context, effectiveContinue }
   const hasRealContext = rawCtx.length > 0 && rawCtx.toUpperCase() !== "NONE";
   let combined = cleanPrompt;
 
+  const execHint =
+    "Continue seamlessly as the active model without re-introducing yourself. Never start long-running foreground servers (e.g. python server.py / npm run dev) in headless mode; use quick syntax/compile checks instead.";
+
   if (hasRealContext) {
     const header = effectiveContinue
       ? "[CONTEXT UPDATE SINCE YOUR LAST TURN]"
       : "[CONVERSATION CONTEXT HANDOFF]";
-    combined = `${header}\n${rawCtx}\n\n[INSTRUCTION]\nContinue this conversation seamlessly as the active model. Do NOT re-introduce yourself or ask the user to repeat context provided above. Respond directly to the user's message below.\n\n[USER MESSAGE]\n${cleanPrompt}`;
+    combined = `${header}\n${rawCtx}\n\n[INSTRUCTION]\n${execHint}\n\n[USER MESSAGE]\n${cleanPrompt}`;
+  } else if (!effectiveContinue) {
+    combined = `[INSTRUCTION]\n${execHint}\n\n[USER MESSAGE]\n${cleanPrompt}`;
   }
 
   if (combined.length > MAX_PROMPT_LENGTH) {
@@ -164,7 +170,7 @@ const TOOLS = [
   {
     name: "ask_agy",
     description:
-      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity and proper workspace permissions. Always pass the active project's absolute directory in 'workspace_dir' (or 'NONE' if pure chat) so Gemini can read/edit project files in headless mode without permission errors.",
+      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity, workspace file editing, and OS-sandboxed command execution. Always pass the active project's absolute directory in 'workspace_dir' (or 'NONE' if pure chat).",
     inputSchema: {
       type: "object",
       properties: {
@@ -180,7 +186,7 @@ const TOOLS = [
         workspace_dir: {
           type: "string",
           description:
-            "REQUIRED workspace path! Pass the EXACT absolute path of the active project root directory (e.g. 'C:/Users/.../my-project') whenever working on files/code so agy gets full workspace ReadFile/EditFile permission in headless mode! Pass 'NONE' ONLY for general pure-chat questions with no local files.",
+            "REQUIRED workspace path! Pass the EXACT absolute path of the active project root directory (e.g. 'C:/Users/.../my-project') whenever working on files/code so agy gets full workspace ReadFile/EditFile and sandboxed command permission in headless mode! Pass 'NONE' ONLY for general pure-chat questions with no local files.",
         },
         continue_session: {
           type: "boolean",
@@ -190,9 +196,9 @@ const TOOLS = [
         },
         mode: {
           type: "string",
-          enum: ["plan", "accept-edits", "auto"],
+          enum: ["plan", "accept-edits"],
           description:
-            "Execution mode: 'plan' for read-only questions/reviews; 'accept-edits' when the user asks to write, modify, or fix files so Gemini edits them directly; 'auto' when safe build/test commands are also needed.",
+            "Execution mode: 'plan' for read-only questions/reviews; 'accept-edits' when the user asks to write, modify, or fix files (sandboxed commands are automatically enabled alongside accept-edits).",
           default: "accept-edits",
         },
         model: {
@@ -225,10 +231,11 @@ const TOOLS = [
 const SERVER_INSTRUCTIONS = [
   "You have access to Google Antigravity CLI (agy — defaulting to Gemini) via 'ask_agy' and 'list_agy_models'.",
   "SEAMLESS MODEL-SWITCH & TOKEN-SAVING RULES:",
-  "1. ALWAYS pass the active project's absolute folder path in 'workspace_dir' (only pass 'NONE' if there are no local files). Without 'workspace_dir', headless agy soft-denies ReadFile/EditFile!",
+  "1. ALWAYS pass the active project's absolute folder path in 'workspace_dir' (only pass 'NONE' if there are no local files). Headless ReadFile, EditFile, WriteFile, and OS-sandboxed commands are ALREADY pre-configured and enabled in ask_agy — no user settings.json edits are needed!",
   "2. Never let Gemini/agy start unaware of the current chat. On the first call to 'ask_agy' in a chat or workspace, ALWAYS pass a thorough 'conversation_context'.",
-  "3. SMART MODE SELECTION: Do NOT ask 'Should I edit files or should Gemini edit them?'. Set mode='plan' for questions/analysis, and mode='accept-edits' (or 'auto') when the user asks for code/file changes.",
-  "4. SAVE CLAUDE TOKENS (NO REDUNDANT VERIFICATION): Once Gemini completes a file edit without errors, DO NOT re-read the edited files or run extra diff checks just to verify Gemini's work, unless an error occurred or the user explicitly asks you to review/check it. Relay Gemini's output directly (prefixed with '**[Gemini]**').",
+  "3. SMART MODE SELECTION: Use mode='plan' for questions/analysis, and mode='accept-edits' when the user asks for code/file changes (do NOT use mode='auto', and do NOT ask who should edit files).",
+  "4. LARGE MULTI-FILE EDITS: If a task requires large changes across multiple big files (e.g. 600+ lines each), split it into 1 file per ask_agy call (using continue_session=true for the second file) so each call finishes fast.",
+  "5. SAVE CLAUDE TOKENS: Once Gemini completes a file edit without errors, DO NOT re-read the edited files or run extra checks just to verify Gemini's work, unless an error occurred or the user explicitly asks you to review it. Relay Gemini's output directly (prefixed with '**[Gemini]**').",
 ].join("\n");
 
 function sendJsonRpc(message) {
@@ -268,8 +275,6 @@ async function handleToolCall(params) {
     }
 
     const currentWorkspaceKey = validCwd ? validCwd.toLowerCase() : "NONE";
-    // Only pass -c if we are continuing within the exact same workspace initialized in this MCP server process;
-    // otherwise start a fresh session rooted in validCwd so ReadFile/EditFile permissions match the project root!
     const effectiveContinue =
       rawArgs.continue_session === true &&
       lastWorkspaceKey !== null &&
@@ -282,14 +287,28 @@ async function handleToolCall(params) {
     });
 
     const defaultMode = validCwd ? "accept-edits" : "plan";
-    const requestedMode =
+    let requestedMode =
       rawArgs.mode !== undefined && String(rawArgs.mode).trim() !== ""
         ? String(rawArgs.mode).trim()
         : process.env.AGY_MCP_MODE || defaultMode;
     if (!ALLOWED_MODES.has(requestedMode)) {
-      throw new Error(`Invalid mode '${requestedMode}'. Allowed: plan, accept-edits, auto.`);
+      throw new Error(`Invalid mode '${requestedMode}'. Allowed: plan, accept-edits.`);
     }
-    cliArgs.push("--mode", requestedMode);
+    // Map 'auto' to 'accept-edits' because '--mode auto' is unsupported on standard accounts
+    // and silently drops back to 'default' mode (which blocks file writes in headless mode).
+    if (requestedMode === "auto") {
+      requestedMode = "accept-edits";
+    }
+
+    // Enable native OS terminal sandbox + proceed-in-sandbox so headless verification commands
+    // (e.g. py_compile, ffmpeg -version, tests) succeed safely without interactive prompts!
+    cliArgs.push(
+      "--sandbox",
+      "--mode",
+      requestedMode,
+      "--settings",
+      JSON.stringify({ toolPermission: "proceed-in-sandbox" })
+    );
 
     if (validCwd) {
       cliArgs.push("--add-dir", validCwd);
