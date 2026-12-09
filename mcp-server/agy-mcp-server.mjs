@@ -7,7 +7,7 @@
  * - Local stdio transport only (opens zero network ports).
  * - Never invokes a shell (shell: false) — immune to shell/command injection.
  * - Strict allowlist validation on flags (model, effort, mode) and flag-prefix protection on prompts.
- * - Defaults to safe read-only planning mode (--mode plan) for Q&A, allows --mode accept-edits for requested code edits; never passes --dangerously-skip-permissions.
+ * - Grants workspace access ONLY to the validated workspace_dir via cwd + --add-dir; never uses --dangerously-skip-permissions.
  */
 
 import { spawn } from "node:child_process";
@@ -17,14 +17,18 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "1.3.0";
 
 const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-const ALLOWED_MODES = new Set(["plan", "accept-edits"]);
+const ALLOWED_MODES = new Set(["plan", "accept-edits", "auto"]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
 const MAX_PROMPT_LENGTH = 24000;
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 300000;
+
+// Track active workspace directory so we never resume (-c) a session rooted in a different folder
+// (which would cause headless ReadFile/EditFile soft-denials outside the old session's workspace).
+let lastWorkspaceKey = null;
 
 function resolveAgyBinary() {
   if (process.env.AGY_PATH && existsSync(process.env.AGY_PATH)) {
@@ -129,7 +133,7 @@ function runAgy(args, cwd, timeoutMs = DEFAULT_TIMEOUT_MS) {
   });
 }
 
-function buildCombinedPrompt({ prompt, conversation_context, continue_session }) {
+function buildCombinedPrompt({ prompt, conversation_context, effectiveContinue }) {
   const cleanPrompt = String(prompt ?? "").trim();
   if (!cleanPrompt) {
     throw new Error("'prompt' is required and cannot be empty.");
@@ -140,7 +144,7 @@ function buildCombinedPrompt({ prompt, conversation_context, continue_session })
   let combined = cleanPrompt;
 
   if (hasRealContext) {
-    const header = continue_session
+    const header = effectiveContinue
       ? "[CONTEXT UPDATE SINCE YOUR LAST TURN]"
       : "[CONVERSATION CONTEXT HANDOFF]";
     combined = `${header}\n${rawCtx}\n\n[INSTRUCTION]\nContinue this conversation seamlessly as the active model. Do NOT re-introduce yourself or ask the user to repeat context provided above. Respond directly to the user's message below.\n\n[USER MESSAGE]\n${cleanPrompt}`;
@@ -160,36 +164,36 @@ const TOOLS = [
   {
     name: "ask_agy",
     description:
-      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity so it feels like a native in-chat model switch. Use mode='plan' for questions/analysis, and mode='accept-edits' (with workspace_dir if editing a local project) when the user asks for code/file changes — without asking who should edit the files.",
+      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity and proper workspace permissions. Always pass the active project's absolute directory in 'workspace_dir' (or 'NONE' if pure chat) so Gemini can read/edit project files in headless mode without permission errors.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: {
           type: "string",
-          description: "The user's exact latest message or question.",
+          description: "The user's exact latest message or coding task.",
         },
         conversation_context: {
           type: "string",
           description:
-            "REQUIRED context handoff so Gemini/agy never starts unaware of the chat! On the first switch in an ongoing chat, summarize everything discussed so far (language, user goal, key decisions, code/files/errors, and recent turns). After intermediate Claude turns, pass only the new turns since agy's last reply. Pass 'NONE' ONLY if there is zero new context (e.g. very first message of chat or consecutive turn with continue_session=true).",
-        },
-        continue_session: {
-          type: "boolean",
-          description:
-            "Set to true on consecutive agy turns (or when returning to agy in the same conversation) to pass '-c' (--continue) and preserve agy's session memory. Set to false on the first agy call of a conversation.",
-          default: false,
-        },
-        mode: {
-          type: "string",
-          enum: ["plan", "accept-edits"],
-          description:
-            "Execution mode: 'plan' (default, read-only) for questions, explanations, or reviews; 'accept-edits' when the user asks to write, modify, fix, or restore code/files so Gemini applies the changes directly.",
-          default: "plan",
+            "REQUIRED context handoff so Gemini/agy never starts unaware of the chat! On the first switch in an ongoing chat, summarize everything discussed so far (language, user goal, key decisions, relevant files/errors, and recent turns). After intermediate Claude turns, pass only the new turns since agy's last reply. Pass 'NONE' ONLY on consecutive agy turns in the exact same workspace when no intermediate Claude messages happened.",
         },
         workspace_dir: {
           type: "string",
           description:
-            "Optional absolute path to the local project directory when working on a codebase.",
+            "REQUIRED workspace path! Pass the EXACT absolute path of the active project root directory (e.g. 'C:/Users/.../my-project') whenever working on files/code so agy gets full workspace ReadFile/EditFile permission in headless mode! Pass 'NONE' ONLY for general pure-chat questions with no local files.",
+        },
+        continue_session: {
+          type: "boolean",
+          description:
+            "Set to true on follow-up agy turns within the same workspace to preserve agy's session memory (-c). Set to false on the first agy call in a workspace.",
+          default: false,
+        },
+        mode: {
+          type: "string",
+          enum: ["plan", "accept-edits", "auto"],
+          description:
+            "Execution mode: 'plan' for read-only questions/reviews; 'accept-edits' when the user asks to write, modify, or fix files so Gemini edits them directly; 'auto' when safe build/test commands are also needed.",
+          default: "accept-edits",
         },
         model: {
           type: "string",
@@ -202,7 +206,7 @@ const TOOLS = [
           description: "Optional reasoning effort level.",
         },
       },
-      required: ["prompt", "conversation_context"],
+      required: ["prompt", "conversation_context", "workspace_dir"],
       additionalProperties: false,
     },
   },
@@ -220,12 +224,11 @@ const TOOLS = [
 
 const SERVER_INSTRUCTIONS = [
   "You have access to Google Antigravity CLI (agy — defaulting to Gemini) via 'ask_agy' and 'list_agy_models'.",
-  "SEAMLESS MODEL-SWITCH RULES:",
-  "1. Never let Gemini/agy start unaware of the current chat. On the first call to 'ask_agy' in an ongoing chat, ALWAYS pass a detailed 'conversation_context' (language, goals, decisions, code/files, recent turns).",
-  "2. On consecutive turns while switched to agy, set 'continue_session': true and 'conversation_context': 'NONE'.",
-  "3. If you answered intermediate turns in Claude and the user switches back to agy, set 'continue_session': true AND summarize the intermediate Claude turns in 'conversation_context'.",
-  "4. SMART MODE SELECTION: Do NOT ask 'Should I edit files or should Gemini edit them?'. Automatically set mode='plan' for questions/discussions, and mode='accept-edits' (plus workspace_dir if in a project) when the user asks to add, fix, or modify code/files.",
-  "5. When the user says 'switch to Gemini' / 'Gemini'ye geç', keep routing subsequent turns to 'ask_agy' until they ask to return to Claude, and output agy's reply directly (prefixed with '**[Gemini]**') without third-person summarizing.",
+  "SEAMLESS MODEL-SWITCH & TOKEN-SAVING RULES:",
+  "1. ALWAYS pass the active project's absolute folder path in 'workspace_dir' (only pass 'NONE' if there are no local files). Without 'workspace_dir', headless agy soft-denies ReadFile/EditFile!",
+  "2. Never let Gemini/agy start unaware of the current chat. On the first call to 'ask_agy' in a chat or workspace, ALWAYS pass a thorough 'conversation_context'.",
+  "3. SMART MODE SELECTION: Do NOT ask 'Should I edit files or should Gemini edit them?'. Set mode='plan' for questions/analysis, and mode='accept-edits' (or 'auto') when the user asks for code/file changes.",
+  "4. SAVE CLAUDE TOKENS (NO REDUNDANT VERIFICATION): Once Gemini completes a file edit without errors, DO NOT re-read the edited files or run extra diff checks just to verify Gemini's work, unless an error occurred or the user explicitly asks you to review/check it. Relay Gemini's output directly (prefixed with '**[Gemini]**').",
 ].join("\n");
 
 function sendJsonRpc(message) {
@@ -252,29 +255,47 @@ async function handleToolCall(params) {
   }
 
   if (toolName === "ask_agy" || toolName === "ask_gemini") {
-    const safePrompt = buildCombinedPrompt(rawArgs);
     const cliArgs = [];
 
-    const requestedMode =
-      rawArgs.mode !== undefined && String(rawArgs.mode).trim() !== ""
-        ? String(rawArgs.mode).trim()
-        : process.env.AGY_MCP_MODE || "plan";
-    if (!ALLOWED_MODES.has(requestedMode)) {
-      throw new Error(`Invalid mode '${requestedMode}'. Allowed: plan, accept-edits.`);
-    }
-    cliArgs.push("--mode", requestedMode);
-
     let validCwd = undefined;
-    if (rawArgs.workspace_dir !== undefined && String(rawArgs.workspace_dir).trim() !== "") {
-      const candidateDir = path.resolve(String(rawArgs.workspace_dir).trim());
+    const rawWs = rawArgs.workspace_dir !== undefined ? String(rawArgs.workspace_dir).trim() : "";
+    if (rawWs !== "" && rawWs.toUpperCase() !== "NONE") {
+      const candidateDir = path.resolve(rawWs);
       if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
         throw new Error(`workspace_dir does not exist or is not a directory: '${candidateDir}'`);
       }
       validCwd = candidateDir;
-      cliArgs.push("--add-dir", candidateDir);
     }
 
-    if (rawArgs.continue_session === true) {
+    const currentWorkspaceKey = validCwd ? validCwd.toLowerCase() : "NONE";
+    // Only pass -c if we are continuing within the exact same workspace initialized in this MCP server process;
+    // otherwise start a fresh session rooted in validCwd so ReadFile/EditFile permissions match the project root!
+    const effectiveContinue =
+      rawArgs.continue_session === true &&
+      lastWorkspaceKey !== null &&
+      lastWorkspaceKey === currentWorkspaceKey;
+
+    const safePrompt = buildCombinedPrompt({
+      prompt: rawArgs.prompt,
+      conversation_context: rawArgs.conversation_context,
+      effectiveContinue,
+    });
+
+    const defaultMode = validCwd ? "accept-edits" : "plan";
+    const requestedMode =
+      rawArgs.mode !== undefined && String(rawArgs.mode).trim() !== ""
+        ? String(rawArgs.mode).trim()
+        : process.env.AGY_MCP_MODE || defaultMode;
+    if (!ALLOWED_MODES.has(requestedMode)) {
+      throw new Error(`Invalid mode '${requestedMode}'. Allowed: plan, accept-edits, auto.`);
+    }
+    cliArgs.push("--mode", requestedMode);
+
+    if (validCwd) {
+      cliArgs.push("--add-dir", validCwd);
+    }
+
+    if (effectiveContinue) {
       cliArgs.push("-c");
     }
 
@@ -298,6 +319,8 @@ async function handleToolCall(params) {
     cliArgs.push("--output-format", "text", "-p", safePrompt);
 
     const { stdout, stderr } = await runAgy(cliArgs, validCwd);
+    lastWorkspaceKey = currentWorkspaceKey;
+
     const output = stdout || stderr || "(agy returned an empty response)";
     return {
       content: [{ type: "text", text: output }],
