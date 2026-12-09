@@ -7,21 +7,21 @@
  * - Local stdio transport only (opens zero network ports).
  * - Never invokes a shell (shell: false) — immune to shell/command injection.
  * - Strict allowlist validation on flags (model, effort, mode) and flag-prefix protection on prompts.
- * - Defaults to safe read-only planning mode (--mode plan); never passes --dangerously-skip-permissions.
+ * - Defaults to safe read-only planning mode (--mode plan) for Q&A, allows --mode accept-edits for requested code edits; never passes --dangerously-skip-permissions.
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.2.0";
 
 const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-const ALLOWED_MODES = new Set(["plan", "accept-edits", "auto"]);
+const ALLOWED_MODES = new Set(["plan", "accept-edits"]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
 const MAX_PROMPT_LENGTH = 24000;
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 300000;
@@ -66,7 +66,7 @@ function resolveAgyBinary() {
   return null;
 }
 
-function runAgy(args, timeoutMs = DEFAULT_TIMEOUT_MS) {
+function runAgy(args, cwd, timeoutMs = DEFAULT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const agyBin = resolveAgyBinary();
     if (!agyBin) {
@@ -78,11 +78,16 @@ function runAgy(args, timeoutMs = DEFAULT_TIMEOUT_MS) {
       return;
     }
 
-    const child = spawn(agyBin, args, {
+    const spawnOpts = {
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    };
+    if (cwd) {
+      spawnOpts.cwd = cwd;
+    }
+
+    const child = spawn(agyBin, args, spawnOpts);
 
     let stdout = "";
     let stderr = "";
@@ -155,7 +160,7 @@ const TOOLS = [
   {
     name: "ask_agy",
     description:
-      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity so it feels like a native in-chat model switch. Always populate 'conversation_context' when switching mid-chat, and set 'continue_session' to true on follow-up turns.",
+      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity so it feels like a native in-chat model switch. Use mode='plan' for questions/analysis, and mode='accept-edits' (with workspace_dir if editing a local project) when the user asks for code/file changes — without asking who should edit the files.",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,6 +178,18 @@ const TOOLS = [
           description:
             "Set to true on consecutive agy turns (or when returning to agy in the same conversation) to pass '-c' (--continue) and preserve agy's session memory. Set to false on the first agy call of a conversation.",
           default: false,
+        },
+        mode: {
+          type: "string",
+          enum: ["plan", "accept-edits"],
+          description:
+            "Execution mode: 'plan' (default, read-only) for questions, explanations, or reviews; 'accept-edits' when the user asks to write, modify, fix, or restore code/files so Gemini applies the changes directly.",
+          default: "plan",
+        },
+        workspace_dir: {
+          type: "string",
+          description:
+            "Optional absolute path to the local project directory when working on a codebase.",
         },
         model: {
           type: "string",
@@ -207,7 +224,8 @@ const SERVER_INSTRUCTIONS = [
   "1. Never let Gemini/agy start unaware of the current chat. On the first call to 'ask_agy' in an ongoing chat, ALWAYS pass a detailed 'conversation_context' (language, goals, decisions, code/files, recent turns).",
   "2. On consecutive turns while switched to agy, set 'continue_session': true and 'conversation_context': 'NONE'.",
   "3. If you answered intermediate turns in Claude and the user switches back to agy, set 'continue_session': true AND summarize the intermediate Claude turns in 'conversation_context'.",
-  "4. When the user says 'switch to Gemini' / 'Gemini'ye geç', keep routing subsequent turns to 'ask_agy' until they ask to return to Claude, and output agy's reply directly (prefixed with '**[Gemini]**') without third-person summarizing.",
+  "4. SMART MODE SELECTION: Do NOT ask 'Should I edit files or should Gemini edit them?'. Automatically set mode='plan' for questions/discussions, and mode='accept-edits' (plus workspace_dir if in a project) when the user asks to add, fix, or modify code/files.",
+  "5. When the user says 'switch to Gemini' / 'Gemini'ye geç', keep routing subsequent turns to 'ask_agy' until they ask to return to Claude, and output agy's reply directly (prefixed with '**[Gemini]**') without third-person summarizing.",
 ].join("\n");
 
 function sendJsonRpc(message) {
@@ -227,7 +245,7 @@ async function handleToolCall(params) {
   const rawArgs = params?.arguments ?? {};
 
   if (toolName === "list_agy_models" || toolName === "list_gemini_models") {
-    const { stdout } = await runAgy(["models"], 30000);
+    const { stdout } = await runAgy(["models"], undefined, 30000);
     return {
       content: [{ type: "text", text: stdout || "No models returned by agy." }],
     };
@@ -237,11 +255,24 @@ async function handleToolCall(params) {
     const safePrompt = buildCombinedPrompt(rawArgs);
     const cliArgs = [];
 
-    const configuredMode = process.env.AGY_MCP_MODE || "plan";
-    if (!ALLOWED_MODES.has(configuredMode)) {
-      throw new Error(`Invalid AGY_MCP_MODE '${configuredMode}'. Allowed: plan, accept-edits, auto.`);
+    const requestedMode =
+      rawArgs.mode !== undefined && String(rawArgs.mode).trim() !== ""
+        ? String(rawArgs.mode).trim()
+        : process.env.AGY_MCP_MODE || "plan";
+    if (!ALLOWED_MODES.has(requestedMode)) {
+      throw new Error(`Invalid mode '${requestedMode}'. Allowed: plan, accept-edits.`);
     }
-    cliArgs.push("--mode", configuredMode);
+    cliArgs.push("--mode", requestedMode);
+
+    let validCwd = undefined;
+    if (rawArgs.workspace_dir !== undefined && String(rawArgs.workspace_dir).trim() !== "") {
+      const candidateDir = path.resolve(String(rawArgs.workspace_dir).trim());
+      if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
+        throw new Error(`workspace_dir does not exist or is not a directory: '${candidateDir}'`);
+      }
+      validCwd = candidateDir;
+      cliArgs.push("--add-dir", candidateDir);
+    }
 
     if (rawArgs.continue_session === true) {
       cliArgs.push("-c");
@@ -266,7 +297,7 @@ async function handleToolCall(params) {
 
     cliArgs.push("--output-format", "text", "-p", safePrompt);
 
-    const { stdout, stderr } = await runAgy(cliArgs);
+    const { stdout, stderr } = await runAgy(cliArgs, validCwd);
     const output = stdout || stderr || "(agy returned an empty response)";
     return {
       content: [{ type: "text", text: output }],

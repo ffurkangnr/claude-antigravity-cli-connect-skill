@@ -7,22 +7,33 @@ description: Seamlessly switch to or delegate tasks to Google Antigravity CLI (a
 
 Use this skill whenever the user wants to switch models (e.g., *"switch to Gemini"*, *"Gemini'ye geç"*, *"use agy"*) or run tasks through the local **Google Antigravity CLI (`agy`)**.
 
-Your primary goal is **zero context loss**: switching to Gemini (or another `agy` model) mid-conversation MUST feel just like selecting a different model inside the same chat window. The `agy` model must never start unaware of prior messages, files, or decisions.
+Your primary goal is **zero context loss and zero friction**: switching to Gemini (or another `agy` model) mid-conversation MUST feel just like selecting a different model inside the same chat window.
 
 ---
 
-## 1. Choose Execution Path (`Chat` MCP vs. `Code` Terminal)
+## 1. Smart Mode Selection (No Unnecessary Permission Questions!)
 
-1. **If MCP tools `ask_agy` and `list_agy_models` are available (Claude Desktop `Chat` or `Code` with MCP):**
-   - Prefer calling `list_agy_models` and `ask_agy` directly!
-   - Pass prior history in `conversation_context` and set `continue_session: true` on follow-up turns.
-2. **If only terminal/shell execution is available (Claude `Code` without MCP):**
+Choose `--mode` (or MCP `mode`) **automatically** from the user's intent — do NOT stop to ask *"Should Gemini edit the files or should I edit them?"*:
+
+- **Questions / Explanations / Architecture Review / Chatting:**
+  - Use **`--mode plan`** (read-only). `agy` answers without modifying files.
+- **Coding / Adding Features / Fixing Bugs / Refactoring (e.g., *"ekle"*, *"düzelt"*, *"geri getir"*, *"implement"*, *"fix"*):**
+  - Automatically use **`--mode accept-edits`** (and pass **`--add-dir "<current-project-path>"`** so `agy` operates in the active workspace) and let **Gemini (`agy`) edit the files directly**!
+  - Having `agy` apply edits directly avoids wasting Claude tokens re-reading and re-applying changes.
+
+---
+
+## 2. Choose Execution Path (`Code` Terminal vs. `Chat` MCP)
+
+1. **In Claude `Code` (when working inside a local project directory with terminal access):**
+   - Prefer running `agy` directly via terminal (or pass `workspace_dir` + `mode` to `ask_agy` MCP) so `--add-dir` points to the current workspace directory and `--mode accept-edits` can edit project files directly when requested.
    - Locate `agy` on `PATH`, or fallback on Windows to `"$env:LOCALAPPDATA\agy\bin\agy.exe"`.
-   - Run `agy models` to discover model IDs and `agy -p ...` to send prompts.
+2. **In Claude Desktop `Chat` (via MCP tools `ask_agy` and `list_agy_models`):**
+   - Call `ask_agy` directly (`list_agy_models` if you need exact model IDs).
 
 ---
 
-## 2. Mandatory Context Continuity (Never Start Blank!)
+## 3. Mandatory Context Continuity (Never Start Blank!)
 
 **CRITICAL RULE:** Never pass only the user's latest message to `agy` when prior conversation exists in Claude. `agy` runs in a separate process and only knows what you hand off or what exists in its resumed (`-c` / `continue_session: true`) session.
 
@@ -37,7 +48,7 @@ Pack the full conversation context:
 *(With `ask_agy` MCP: pass this in `conversation_context` and set `continue_session: false`. With terminal CLI: prepend a `[CONVERSATION CONTEXT HANDOFF]` block before `[USER MESSAGE]`.)*
 
 ### Case B — Consecutive Turns While Switched to `agy`
-- **With `ask_agy` MCP:** Set `continue_session: true` and pass `prompt` (keep the same `model`).
+- **With `ask_agy` MCP:** Set `continue_session: true`, `conversation_context: "NONE"`, and pass `prompt` (keep the same `model`).
 - **With terminal CLI:** Pass `-c` (`--continue`) with the same `--model`.
 
 ### Case C — Returning to `agy` After Intermediate Turns With Claude
@@ -47,14 +58,14 @@ If the user switched back to Claude for some turns and then returns to `agy`:
 
 ---
 
-## 3. Seamless "Model Switch" UX Rules
+## 4. Seamless "Model Switch" UX Rules
 
 1. **Sticky Mode Switch:** When the user says *"Gemini'ye geç"*, *"Gemini ile devam et"*, *"Switch to Gemini"*, etc., route the current turn **and every following turn** to `agy` until the user explicitly asks to return to Claude (e.g., *"Claude'a dön"*).
 2. **Direct Verbatim Output:** Do NOT summarize, paraphrase, or talk about `agy` in the third person (avoid *"I ran agy and Gemini said..."*). Output `agy`'s full response **directly**, prefixed only by a clean indicator such as `**[Gemini]**` so it feels native.
 
 ---
 
-## 4. Terminal CLI Reference (For Claude `Code` Without MCP)
+## 5. Safe Multiline Terminal Execution (Claude `Code`)
 
 Always pass multiline handoff prompts via a quoted variable/heredoc so quotes, code blocks, `$` characters, and Turkish characters never break shell parsing:
 
@@ -64,8 +75,9 @@ Always pass multiline handoff prompts via a quoted variable/heredoc so quotes, c
   $prompt = @'
   <put full handoff + user message here>
   '@
-  & $agy -p $prompt --model <model-id>
+  & $agy -p $prompt --model gemini-4-neon-medium --mode accept-edits --add-dir "."
   ```
+  *(Use `--mode plan` instead of `--mode accept-edits` when the user is only asking a question.)*
 
 - **macOS / Linux (Bash):**
   ```bash
@@ -73,20 +85,13 @@ Always pass multiline handoff prompts via a quoted variable/heredoc so quotes, c
   <put full handoff + user message here>
   EOF
   )
-  agy -p "$PROMPT" --model <model-id>
+  agy -p "$PROMPT" --model gemini-4-neon-medium --mode accept-edits --add-dir "."
   ```
-
-### Useful CLI Flags
-- **Continue active `agy` session:** `-c` (`--continue`)
-- **Select model:** `--model <model-id>`
-- **Reasoning effort:** `--effort <low|medium|high|xhigh|max>`
-- **Attach project directory:** `--add-dir "/path/to/project"`
-- **Execution mode:** `--mode plan` (default safe read-only), `--mode accept-edits`, `--mode auto`
 
 ---
 
-## 5. Safety Rules
+## 6. Safety Rules
 
-- Default to read-only / `--mode plan` unless the user explicitly asks `agy` to edit files or run commands.
+- Use `--mode plan` for pure questions/analysis, and `--mode accept-edits` only when the user asks for code/file changes.
 - Never pass `--dangerously-skip-permissions` unless explicitly requested by the user.
 - Never read, print, or commit credential files from `~/.gemini` or `~/.claude`.
