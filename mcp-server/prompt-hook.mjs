@@ -119,16 +119,15 @@ process.stdin.on("end", () => {
   const state = loadState();
   state.sessions = state.sessions || {};
 
-  const currentSession = state.sessions[sessionId] || state.global || {
+  const currentSession = state.sessions[sessionId] || {
     active: false,
-    model: DEFAULT_MODEL,
+    model: state.global?.model || DEFAULT_MODEL,
   };
 
   const intent = detectSwitchIntent(prompt);
 
   if (intent.action === "disable") {
     state.sessions[sessionId] = { active: false, model: currentSession.model || DEFAULT_MODEL };
-    state.global = { active: false, model: currentSession.model || DEFAULT_MODEL };
     saveState(state);
 
     const out = {
@@ -145,11 +144,11 @@ process.stdin.on("end", () => {
   if (intent.action === "enable") {
     const resolvedModel = parseFuzzyModel(prompt, currentSession.model);
     state.sessions[sessionId] = { active: true, model: resolvedModel };
-    state.global = { active: true, model: resolvedModel };
+    state.global = { active: false, model: resolvedModel };
     saveState(state);
   }
 
-  const activeSession = state.sessions[sessionId] || state.global;
+  const activeSession = state.sessions[sessionId];
   if (!activeSession || !activeSession.active) {
     process.exit(0);
   }

@@ -61,10 +61,7 @@ function saveModeState(active, model) {
   try {
     const state = loadModeState();
     const nextModel = model || state.global?.model || DEFAULT_MODEL;
-    state.global = { active, model: nextModel };
-    for (const k of Object.keys(state.sessions || {})) {
-      state.sessions[k] = { active, model: nextModel };
-    }
+    state.global = { active: false, model: nextModel };
     mkdirSync(STATE_DIR, { recursive: true });
     writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
   } catch {
