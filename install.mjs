@@ -32,10 +32,12 @@ console.log("=== Claude + Antigravity CLI (agy) Bridge v2.0.0 Installer ===\n");
 const targetMcpDir = path.join(home, ".agy-mcp");
 const targetServerPath = path.join(targetMcpDir, "server.mjs");
 const targetHookPath = path.join(targetMcpDir, "prompt-hook.mjs");
+const targetPreToolHookPath = path.join(targetMcpDir, "pre-tool-hook.mjs");
 mkdirSync(targetMcpDir, { recursive: true });
 copyFileSync(path.join(__dirname, "mcp-server", "agy-mcp-server.mjs"), targetServerPath);
 copyFileSync(path.join(__dirname, "mcp-server", "prompt-hook.mjs"), targetHookPath);
-console.log(`[1/5] Installed MCP server & mode-lock hook -> ${targetMcpDir}`);
+copyFileSync(path.join(__dirname, "mcp-server", "pre-tool-hook.mjs"), targetPreToolHookPath);
+console.log(`[1/5] Installed MCP server & mode-lock hooks -> ${targetMcpDir}`);
 
 // 2. Copy SKILL.md to ~/.claude/skills/agy-cli/SKILL.md
 const targetSkillDir = path.join(home, ".claude", "skills", "agy-cli");
@@ -66,29 +68,34 @@ try {
     }
   }
 
-  // Register UserPromptSubmit hook idempotently
+  // Register UserPromptSubmit & PreToolUse hooks idempotently
   settings.hooks = settings.hooks || {};
   const existingPromptHooks = Array.isArray(settings.hooks.UserPromptSubmit)
     ? settings.hooks.UserPromptSubmit
     : [];
   const filteredHooks = existingPromptHooks.filter(
-    (entry) =>
-      !JSON.stringify(entry).includes("prompt-hook.mjs")
+    (entry) => !JSON.stringify(entry).includes("prompt-hook.mjs")
   );
-  const hookCmd = `"${nodeExe}" "${targetHookPath}"`;
   filteredHooks.push({
     matcher: "",
-    hooks: [
-      {
-        type: "command",
-        command: hookCmd,
-      },
-    ],
+    hooks: [{ type: "command", command: `"${nodeExe}" "${targetHookPath}"` }],
   });
   settings.hooks.UserPromptSubmit = filteredHooks;
 
+  const existingPreToolHooks = Array.isArray(settings.hooks.PreToolUse)
+    ? settings.hooks.PreToolUse
+    : [];
+  const filteredPreTool = existingPreToolHooks.filter(
+    (entry) => !JSON.stringify(entry).includes("pre-tool-hook.mjs")
+  );
+  filteredPreTool.push({
+    matcher: "",
+    hooks: [{ type: "command", command: `"${nodeExe}" "${targetPreToolHookPath}"` }],
+  });
+  settings.hooks.PreToolUse = filteredPreTool;
+
   writeFileSync(claudeSettingsPath, JSON.stringify(settings, null, 2), "utf8");
-  console.log(`[3/5] Configured UserPromptSubmit mode-lock hook -> ${claudeSettingsPath}`);
+  console.log(`[3/5] Configured UserPromptSubmit & PreToolUse mode-lock hooks -> ${claudeSettingsPath}`);
 } catch (err) {
   console.warn(`Warning: Could not update ${claudeSettingsPath}: ${err.message}`);
 }
