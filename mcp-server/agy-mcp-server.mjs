@@ -2,24 +2,27 @@
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for Google Antigravity CLI (agy).
  *
- * Security guarantees:
- * - Zero external npm dependencies (no supply-chain risk).
- * - Local stdio transport only (opens zero network ports).
+ * v2.0.0 Features & Security guarantees:
+ * - Persistent Bridge Lock state (~/.agy-mcp/mode-state.json) shared with prompt-hook.mjs + set_agy_mode tool.
+ * - Fuzzy model resolution (e.g. "hidrojen medium" -> "gemini-4-hydrogen-medium").
+ * - Zero external npm dependencies (no supply-chain risk) & local stdio transport only (zero network ports).
  * - Never invokes a shell (shell: false) — immune to shell/command injection.
- * - Strict allowlist validation on flags (model, effort, mode) and flag-prefix protection on prompts.
  * - Scopes file edits strictly to workspace_dir (--add-dir + --mode accept-edits) and restricts
  *   headless commands to an explicit developer-tool allowlist with destructive patterns denied
  *   (Deny > Allow), without ever using --dangerously-skip-permissions.
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "1.5.0";
+const SERVER_VERSION = "2.0.0";
+
+const STATE_DIR = path.join(os.homedir(), ".agy-mcp");
+const STATE_FILE = path.join(STATE_DIR, "mode-state.json");
 
 const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
@@ -28,7 +31,6 @@ const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
 const MAX_PROMPT_LENGTH = 24000;
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 900000; // 15 minutes
 
-// Scoped headless command policy for coding mode (Deny always overrides Allow in Antigravity).
 const EDIT_MODE_SETTINGS = JSON.stringify({
   permissions: {
     allow: [
@@ -42,8 +44,59 @@ const EDIT_MODE_SETTINGS = JSON.stringify({
   },
 });
 
-// Track active workspace directory so we never resume (-c) a session rooted in a different folder.
 let lastWorkspaceKey = null;
+
+function loadModeState() {
+  try {
+    if (existsSync(STATE_FILE)) {
+      return JSON.parse(readFileSync(STATE_FILE, "utf8"));
+    }
+  } catch {
+    // Ignore
+  }
+  return { global: { active: false, model: DEFAULT_MODEL }, sessions: {} };
+}
+
+function saveModeState(active, model) {
+  try {
+    const state = loadModeState();
+    const nextModel = model || state.global?.model || DEFAULT_MODEL;
+    state.global = { active, model: nextModel };
+    for (const k of Object.keys(state.sessions || {})) {
+      state.sessions[k] = { active, model: nextModel };
+    }
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+  } catch {
+    // Non-fatal
+  }
+}
+
+function normalizeModelInput(rawModel) {
+  const state = loadModeState();
+  const persistedModel = state.global?.model || DEFAULT_MODEL;
+  if (!rawModel || !String(rawModel).trim()) {
+    return persistedModel;
+  }
+  const s = String(rawModel).trim().toLowerCase();
+  if (MODEL_ID_REGEX.test(s) && !s.startsWith("-") && s.includes("-")) {
+    return s;
+  }
+  let family = null;
+  if (/(hidrojen|hydrogen)/.test(s)) family = "gemini-4-hydrogen";
+  else if (/(karbon|carbon)/.test(s)) family = "gemini-4-carbon";
+  else if (/neon/.test(s)) family = "gemini-4-neon";
+
+  let tier = "medium";
+  if (/\bxhigh\b/.test(s)) tier = "xhigh";
+  else if (/\b(high|yüksek|yuksek)\b/.test(s)) tier = "high";
+  else if (/\b(low|düşük|dusuk)\b/.test(s)) tier = "low";
+
+  if (family) {
+    return `${family}-${tier}`;
+  }
+  return s;
+}
 
 function resolveAgyBinary() {
   if (process.env.AGY_PATH && existsSync(process.env.AGY_PATH)) {
@@ -159,7 +212,7 @@ function buildCombinedPrompt({ prompt, conversation_context, effectiveContinue }
   let combined = cleanPrompt;
 
   const execHint =
-    "Continue seamlessly as the active model without re-introducing yourself. Never start long-running foreground servers (e.g. python server.py / npm run dev) in headless mode; use quick syntax checks (e.g. python -m py_compile, node --check) when verifying code.";
+    "Continue seamlessly as the active model without re-introducing yourself unless explicitly asked which model you are. Never start infinite blocking foreground servers (e.g. npx expo start / npm run dev) directly on stdio in headless mode because they never exit; use quick verification checks (e.g. python -m py_compile, npx tsc --noEmit) instead.";
 
   if (hasRealContext) {
     const header = effectiveContinue
@@ -176,7 +229,6 @@ function buildCombinedPrompt({ prompt, conversation_context, effectiveContinue }
     );
   }
 
-  // Prevent leading '-' from ever being parsed as a CLI flag.
   return combined.startsWith("-") ? ` ${combined}` : combined;
 }
 
@@ -184,23 +236,23 @@ const TOOLS = [
   {
     name: "ask_agy",
     description:
-      "Switch to or query Google Antigravity CLI (agy — defaults to Gemini) with full conversation context continuity, workspace file editing, and safe developer CLI verification. Always pass the active project's absolute directory in 'workspace_dir' (or 'NONE' if pure chat).",
+      "Pass-through router to Google Antigravity CLI (agy — Gemini). When Gemini mode is active, forward EVERY user message (including 'hangi modelsin?', meta-questions, and coding tasks) unmodified to ask_agy without answering as Claude.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: {
           type: "string",
-          description: "The user's exact latest message or coding task.",
+          description: "The user's exact unmodified message or coding task.",
         },
         conversation_context: {
           type: "string",
           description:
-            "REQUIRED context handoff so Gemini/agy never starts unaware of the chat! On the first switch in an ongoing chat, summarize everything discussed so far (language, user goal, key decisions, relevant files/errors, and recent turns). After intermediate Claude turns, pass only the new turns since agy's last reply. Pass 'NONE' ONLY on consecutive agy turns in the exact same workspace when no intermediate Claude messages happened.",
+            "REQUIRED context handoff so Gemini never starts unaware of the chat! On the first switch in an ongoing chat, summarize everything discussed so far (language, user goal, key decisions, relevant files/errors, and recent turns). After intermediate Claude turns, pass only the new turns since agy's last reply. Pass 'NONE' ONLY on consecutive agy turns in the exact same workspace.",
         },
         workspace_dir: {
           type: "string",
           description:
-            "REQUIRED workspace path! Pass the EXACT absolute path of the active project root directory (e.g. 'C:/projects/my-app') whenever working on files/code so agy gets full workspace ReadFile/EditFile and developer command permission in headless mode! Pass 'NONE' ONLY for general pure-chat questions with no local files.",
+            "REQUIRED workspace path! Pass the EXACT absolute path of the active project root directory (e.g. 'C:/projects/my-app') whenever working on files/code! Pass 'NONE' ONLY for general pure-chat questions with no local files.",
         },
         continue_session: {
           type: "boolean",
@@ -217,8 +269,8 @@ const TOOLS = [
         },
         model: {
           type: "string",
-          description: `Optional model ID (defaults to '${DEFAULT_MODEL}'). Call list_agy_models to see all available Gemini/Claude models.`,
-          default: DEFAULT_MODEL,
+          description:
+            "Optional model ID or fuzzy name (e.g. 'gemini-4-hydrogen-medium', 'gemini-4-neon-medium', 'gemini-4-carbon-medium'). Defaults to the locked active Gemini model.",
         },
         effort: {
           type: "string",
@@ -227,6 +279,27 @@ const TOOLS = [
         },
       },
       required: ["prompt", "conversation_context", "workspace_dir"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "set_agy_mode",
+    description:
+      "Explicitly lock or unlock persistent Gemini Bridge Mode on disk so '/model' or '/compact' in Claude never drops Gemini mode. Call with active=true when switching to Gemini (without an immediate question) and active=false ONLY when the user says 'Claude'a dön' / 'switch back to Claude'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        active: {
+          type: "boolean",
+          description: "true to lock Gemini Bridge Mode ON; false to switch back to Claude.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional Gemini model ID or name (e.g. 'gemini-4-hydrogen-medium', 'gemini-4-neon-medium').",
+        },
+      },
+      required: ["active"],
       additionalProperties: false,
     },
   },
@@ -243,13 +316,13 @@ const TOOLS = [
 ];
 
 const SERVER_INSTRUCTIONS = [
-  "You have access to Google Antigravity CLI (agy — defaulting to Gemini) via 'ask_agy' and 'list_agy_models'.",
-  "SEAMLESS MODEL-SWITCH & TOKEN-SAVING RULES:",
-  "1. ALWAYS pass the active project's absolute folder path in 'workspace_dir' (only pass 'NONE' if there are no local files). Headless ReadFile, EditFile, WriteFile, and developer verification commands (python, node, git, ffmpeg, pytest, tsc) are ALREADY pre-configured in ask_agy v1.5.0!",
-  "2. Never let Gemini/agy start unaware of the current chat. On the first call to 'ask_agy' in a chat or workspace, ALWAYS pass a thorough 'conversation_context'.",
-  "3. SMART MODE SELECTION: Use mode='plan' for questions/analysis, and mode='accept-edits' when the user asks for code/file changes (do NOT ask who should edit files).",
-  "4. LARGE MULTI-FILE EDITS: If a task requires large changes across multiple big files (e.g. 600+ lines each), split it into 1 file per ask_agy call (using continue_session=true for the second file) so each call finishes fast.",
-  "5. SAVE CLAUDE TOKENS: Once Gemini completes a file edit without errors, DO NOT re-read the edited files or run extra checks just to verify Gemini's work, unless an error occurred or the user explicitly asks you to review it. Relay Gemini's output directly (prefixed with '**[Gemini]**').",
+  "You have access to Google Antigravity CLI (agy — Gemini) via 'ask_agy', 'set_agy_mode', and 'list_agy_models'.",
+  "INVISIBLE PASS-THROUGH BRIDGE RULES:",
+  "1. When the user switches to Gemini (e.g. 'Gemini'ye geç', 'hidrojen medium geç'), lock mode ON via set_agy_mode(active=true, model=...) or ask_agy, and act as if Claude DOES NOT EXIST until the user explicitly says 'Claude'a dön' (or addresses you as 'Claude, ...').",
+  "2. While Gemini mode is ON, NEVER answer for yourself — EVEN IF the user runs '/model' in Claude or asks 'hangi modelsin?' / 'kimsin?'! Forward EVERY message unmodified to 'ask_agy' so Gemini answers for itself.",
+  "3. NEVER analyze, critique, or second-guess the user's message, and NEVER call Bash/PowerShell/Read/Edit yourself before ask_agy.",
+  "4. ALWAYS pass the active project's absolute folder path in 'workspace_dir' (only 'NONE' if no local files) and use mode='accept-edits' for code changes or mode='plan' for questions.",
+  "5. SAVE CLAUDE TOKENS: Once Gemini completes an edit without errors, DO NOT re-read edited files to verify them. Output ONLY '**[Gemini]**' followed verbatim by ask_agy's reply.",
 ].join("\n");
 
 function sendJsonRpc(message) {
@@ -272,6 +345,25 @@ async function handleToolCall(params) {
     const { stdout } = await runAgy(["models"], undefined, 30000);
     return {
       content: [{ type: "text", text: stdout || "No models returned by agy." }],
+    };
+  }
+
+  if (toolName === "set_agy_mode") {
+    const active = Boolean(rawArgs.active);
+    const resolvedModel = normalizeModelInput(rawArgs.model);
+    if (!MODEL_ID_REGEX.test(resolvedModel) || resolvedModel.startsWith("-")) {
+      throw new Error(`Invalid model ID '${resolvedModel}'. Run list_agy_models for valid IDs.`);
+    }
+    saveModeState(active, resolvedModel);
+    return {
+      content: [
+        {
+          type: "text",
+          text: active
+            ? `Gemini Bridge Mode LOCKED ON (model: ${resolvedModel}). Forward every subsequent user turn directly to ask_agy.`
+            : "Gemini Bridge Mode OFF. Switched back to Claude.",
+        },
+      ],
     };
   }
 
@@ -326,14 +418,14 @@ async function handleToolCall(params) {
       cliArgs.push("-c");
     }
 
-    const modelStr =
-      rawArgs.model !== undefined && String(rawArgs.model).trim() !== ""
-        ? String(rawArgs.model).trim()
-        : DEFAULT_MODEL;
+    const modelStr = normalizeModelInput(rawArgs.model);
     if (!MODEL_ID_REGEX.test(modelStr) || modelStr.startsWith("-")) {
       throw new Error(`Invalid model ID '${modelStr}'. Run list_agy_models for valid IDs.`);
     }
     cliArgs.push("--model", modelStr);
+
+    // Persist active lock & chosen model so /model in Claude never resets Gemini mode!
+    saveModeState(true, modelStr);
 
     if (rawArgs.effort !== undefined && String(rawArgs.effort).trim() !== "") {
       const effortStr = String(rawArgs.effort).trim();
