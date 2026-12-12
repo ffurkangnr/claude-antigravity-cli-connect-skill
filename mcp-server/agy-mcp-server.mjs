@@ -209,7 +209,9 @@ function buildCombinedPrompt({ prompt, conversation_context, effectiveContinue }
   let combined = cleanPrompt;
 
   const execHint =
-    "Continue seamlessly as the active model without re-introducing yourself unless explicitly asked which model you are. Never start infinite blocking foreground servers (e.g. npx expo start / npm run dev) directly on stdio in headless mode because they never exit; use quick verification checks (e.g. python -m py_compile, npx tsc --noEmit) instead.";
+    process.platform === "win32"
+      ? "Continue seamlessly as the active model without re-introducing yourself unless explicitly asked which model you are. If the user asks to start a long-running/interactive dev server (e.g. npx expo start, npm run dev, python server.py), NEVER run it blocking on headless stdio (it will hang forever); instead launch it in a separate visible console window via node: node -e \"require('child_process').spawn('cmd.exe', ['/c', 'start', 'Dev Server', 'cmd.exe', '/k', '<COMMAND>'], { detached: true, stdio: 'ignore' }).unref()\" so it opens visibly and returns immediately."
+      : "Continue seamlessly as the active model without re-introducing yourself unless explicitly asked which model you are. Never run infinite blocking dev servers directly on headless stdio; detach them with stdio redirected so the command returns immediately.";
 
   if (hasRealContext) {
     const header = effectiveContinue
