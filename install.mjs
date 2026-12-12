@@ -26,7 +26,7 @@ const home = os.homedir();
 const isWin = process.platform === "win32";
 const nodeExe = process.execPath;
 
-console.log("=== Claude + Antigravity CLI (agy) Bridge v2.0.0 Installer ===\n");
+console.log("=== Claude + Antigravity CLI (agy) Bridge v2.2.0 Installer ===\n");
 
 // 1. Copy MCP server & prompt hook to ~/.agy-mcp/
 const targetMcpDir = path.join(home, ".agy-mcp");
