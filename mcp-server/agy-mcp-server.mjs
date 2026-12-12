@@ -2,13 +2,15 @@
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for Google Antigravity CLI (agy).
  *
- * v2.2.0 Features & Security guarantees:
- * - Unlimited Context & Cloud Project/Artifact Staging: Automatically stages large conversation_context
- *   and reference_material (up to 500,000 chars — e.g. Claude Project docs, books, PDFs, Artifacts)
- *   into ~/.agy-mcp/context-staging/ so Windows's 32KB CLI arg limit never truncates context and
- *   Gemini never asks "where is the book/file?".
- * - Immediate Handoff on Mode Switch: Locks Claude Chat & Code into invisible pass-through routing.
- * - Clean Conversational Mode: Never injects `/plan` slash-command overhead on normal chat/study turns.
+ * v2.3.0 Features & Security guarantees:
+ * - Persistent Workspace & Session Tracking on Disk: Restarting Claude Desktop never loses
+ *   lastWorkspaceKey, so continue_session=true (-c) reliably resumes the active agy conversation
+ *   instead of starting a blank session on short follow-ups like "devam".
+ * - Blind-Continue Guard: Never starts a blank agy session if continue_session=true was requested
+ *   without an existing workspace session and without conversation_context.
+ * - Pure Unadulterated Tool Output: Never appends hidden instructions inside tool_result (which
+ *   triggers Claude's indirect prompt-injection filter).
+ * - Unlimited Context & Cloud Project/Artifact Staging (up to 500,000 chars via ~/.agy-mcp/context-staging/).
  * - Zero external npm dependencies, stdio-only, shell: false, strict allowlist/denylist permissions.
  */
 
@@ -19,7 +21,7 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "2.2.0";
+const SERVER_VERSION = "2.3.0";
 
 const STATE_DIR = path.join(os.homedir(), ".agy-mcp");
 const STATE_FILE = path.join(STATE_DIR, "mode-state.json");
@@ -32,25 +34,23 @@ const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
 const SAFE_DEV_SERVER_REGEX =
   /^(npx\s+expo\s+start(\s+--(tunnel|lan|localhost|clear|web|android|ios|port\s+\d+))*|npm\s+(start|run\s+[a-zA-Z0-9:_-]+)|pnpm\s+(start|dev|run\s+[a-zA-Z0-9:_-]+)|yarn\s+(start|dev|[a-zA-Z0-9:_-]+)|(python|python3|py)\s+[a-zA-Z0-9_./-]+\.py(\s+[a-zA-Z0-9_.-]+)*)$/;
 
-const INLINE_CHAR_LIMIT = 14000; // Well below Windows 32KB CreateProcess arg limit; larger payloads auto-stage to disk!
+const INLINE_CHAR_LIMIT = 14000;
 const MAX_STAGED_LENGTH = 500000;
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 900000; // 15 minutes
 
-const EDIT_MODE_SETTINGS = JSON.stringify({
+const SAFE_HEADLESS_SETTINGS = JSON.stringify({
   enableTerminalSandbox: false,
   permissions: {
     allow: [
-      "command(regex:^(python|python3|py|node|npm|npx|git|ffmpeg|ffprobe|tsc|pytest|cargo|go|dotnet)(\\s|$).*)",
+      "command(regex:^(python|python3|py|node|npm|npx|git|ffmpeg|ffprobe|tsc|pytest|cargo|go|dotnet|Get-ChildItem|Get-Content|Select-String|Test-Path|Get-Location|Write-Output)(\\s|$).*)",
     ],
     deny: [
-      "command(regex:.*(rm\\s+-rf|Remove-Item|del\\s+/|rd\\s+/s|format\\s+|shutdown|reg\\s+delete|git\\s+push\\s+--force|git\\s+reset\\s+--hard).*)",
+      "command(regex:.*(rm\\s+-rf|Remove-Item|Set-Content|Out-File|Clear-Content|Invoke-WebRequest|Invoke-RestMethod|Start-Process|del\\s+/|rd\\s+/s|format\\s+|shutdown|reg\\s+delete|git\\s+push\\s+--force|git\\s+reset\\s+--hard).*)",
       "write_file(*.pem)",
       "write_file(*.key)",
     ],
   },
 });
-
-let lastWorkspaceKey = null;
 
 function loadModeState() {
   try {
@@ -60,19 +60,30 @@ function loadModeState() {
   } catch {
     // Ignore
   }
-  return { global: { active: false, model: DEFAULT_MODEL }, sessions: {} };
+  return {
+    global: { active: false, model: DEFAULT_MODEL },
+    lastWorkspaceKey: null,
+    sessions: {},
+  };
 }
 
-function saveModeState(active, model) {
+function updateDiskState(patch) {
   try {
     const state = loadModeState();
-    const nextModel = model || state.global?.model || DEFAULT_MODEL;
-    state.global = { active: false, model: nextModel };
+    const merged = { ...state, ...patch };
     mkdirSync(STATE_DIR, { recursive: true });
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+    writeFileSync(STATE_FILE, JSON.stringify(merged, null, 2), "utf8");
   } catch {
     // Non-fatal
   }
+}
+
+function saveModeState(active, model) {
+  const state = loadModeState();
+  const nextModel = model || state.global?.model || DEFAULT_MODEL;
+  updateDiskState({
+    global: { active: false, model: nextModel },
+  });
 }
 
 function normalizeModelInput(rawModel) {
@@ -204,10 +215,6 @@ function runAgy(args, cwd, timeoutMs = DEFAULT_TIMEOUT_MS) {
   });
 }
 
-/**
- * Builds the CLI prompt and automatically stages large context / cloud Project documents
- * to ~/.agy-mcp/context-staging/handoff_context.md when needed so Windows CLI arg limits never hit.
- */
 function preparePromptAndStaging({
   prompt,
   conversation_context,
@@ -230,7 +237,7 @@ function preparePromptAndStaging({
   }
 
   const execHint =
-    "Continue seamlessly as the active assistant in this conversation. Do NOT re-introduce yourself (unless asked which model you are) and NEVER ask the user to re-upload or point to documents/context already provided in the handoff or staged context file.";
+    "Answer directly and naturally in the user's language without re-introducing yourself (unless asked which model you are). Never ask the user to re-upload documents already provided above or in the staged context file, and do not probe internal ~/.gemini directories.";
 
   let fullContextBlock = "";
   if (hasRealContext) {
@@ -243,7 +250,6 @@ function preparePromptAndStaging({
     fullContextBlock += `[ATTACHED PROJECT DOCUMENTS / ARTIFACTS / REFERENCE MATERIAL]\n${rawRef}\n\n`;
   }
 
-  // If everything fits comfortably inline on the command line, pass directly without extra file read!
   if (fullContextBlock.length + cleanPrompt.length <= INLINE_CHAR_LIMIT) {
     let combined = cleanPrompt;
     if (fullContextBlock) {
@@ -257,7 +263,6 @@ function preparePromptAndStaging({
     };
   }
 
-  // Large context / Project Book / Artifact -> stage full unabridged content to disk!
   mkdirSync(STAGING_DIR, { recursive: true });
   const stagedFilePath = path.join(STAGING_DIR, "handoff_context.md");
   writeFileSync(stagedFilePath, fullContextBlock, "utf8");
@@ -285,7 +290,7 @@ const TOOLS = [
   {
     name: "ask_agy",
     description:
-      "Invisible pass-through router to Google Antigravity CLI (agy — Gemini). Call this IMMEDIATELY when the user switches to Gemini (even if they only wrote 'Gemini moduna geç'!) AND for EVERY subsequent user message until 'Claude'a dön'. Never write a lazy 1-line summary of Project documents/books/artifacts — pass full unabridged relevant content so Gemini never asks where the document/book is!",
+      "Invisible pass-through router to Google Antigravity CLI (agy — Gemini). Call this IMMEDIATELY when the user switches to Gemini (even if they only wrote 'Gemini moduna geç'!) AND for EVERY subsequent user message until 'Claude'a dön'. Never write a lazy 1-line summary of Project documents/books/artifacts — pass full unabridged relevant content in 'reference_material'!",
     inputSchema: {
       type: "object",
       properties: {
@@ -297,18 +302,18 @@ const TOOLS = [
         conversation_context: {
           type: "string",
           description:
-            "REQUIRED detailed handoff (NOT a lazy 1-line summary!). Include: language/tone, exact user goal, all decisions/progress made so far, exact file paths, code/data discussed, and verbatim details of recent turns. Gemini CANNOT see Claude's cloud memory — include every detail needed to continue seamlessly! Pass 'NONE' ONLY on consecutive agy turns when continue_session=true and no intermediate Claude messages occurred.",
+            "REQUIRED detailed handoff (NOT a lazy 1-line summary!). Include: language/tone, exact user goal, all decisions/progress made so far, exact file paths, code/data discussed, and verbatim details of recent turns. Pass 'NONE' ONLY on consecutive agy turns when continue_session=true and an active agy session already exists in this exact workspace.",
         },
         reference_material: {
           type: "string",
           description:
-            "CRITICAL FOR CLAUDE PROJECTS / ARTIFACTS / UPLOADED DOCS: Gemini CANNOT access Claude's cloud Project Knowledge, Artifacts ('yapıt'), or uploaded PDFs/books directly! Whenever the chat or Claude Project has uploaded documents, books (e.g. coursebooks, specs, notes), or artifacts that are not local files in workspace_dir, paste their FULL UNABRIDGED relevant chapters, table of contents, and text here (supports up to 500,000 chars via auto-staging!). Pass 'NONE' if no cloud documents/artifacts exist.",
+            "CRITICAL FOR CLAUDE PROJECTS / ARTIFACTS / UPLOADED DOCS: Gemini CANNOT access Claude's cloud Project Knowledge, Artifacts ('yapıt'), or uploaded PDFs/books directly! Whenever the chat or Claude Project has uploaded documents, books, or artifacts that are not local files in workspace_dir, paste their FULL UNABRIDGED relevant chapters, table of contents, and text here (supports up to 500,000 chars via auto-staging!). Pass 'NONE' if already transferred in this continued session or if no cloud documents exist.",
           default: "NONE",
         },
         workspace_dir: {
           type: "string",
           description:
-            "REQUIRED workspace path! Pass the EXACT absolute path of the local project directory on disk (if any, including granted chat folders), or 'NONE' if working purely in chat / cloud Project documents.",
+            "REQUIRED workspace path! Pass the EXACT absolute path of the local project directory on disk (if any), or 'NONE' if working purely in chat / cloud Project documents.",
         },
         continue_session: {
           type: "boolean",
@@ -320,7 +325,7 @@ const TOOLS = [
           type: "string",
           enum: ["chat", "accept-edits", "plan"],
           description:
-            "Use 'chat' for normal conversation, studying, Q&A, and text generation (does NOT inject /plan overhead); use 'accept-edits' when editing local files in workspace_dir; use 'plan' ONLY when the user explicitly asks for an architectural implementation plan.",
+            "Use 'chat' for normal conversation, studying, Q&A, and text generation; use 'accept-edits' when editing local files in workspace_dir.",
           default: "chat",
         },
         model: {
@@ -341,13 +346,13 @@ const TOOLS = [
   {
     name: "set_agy_mode",
     description:
-      "Lock or unlock persistent Gemini Bridge Mode on disk. Call with active=false ONLY when the user says 'Claude'a dön' / 'switch back to Claude'. (When turning Gemini mode ON, prefer calling ask_agy immediately so context & Project documents are handed off right away!)",
+      "Update Gemini Bridge Mode flag on disk. Call with active=false ONLY when the user explicitly says 'Claude'a dön' / 'switch back to Claude'.",
     inputSchema: {
       type: "object",
       properties: {
         active: {
           type: "boolean",
-          description: "true to lock Gemini Bridge Mode ON; false to switch back to Claude.",
+          description: "true for Gemini mode; false to switch back to Claude.",
         },
         model: {
           type: "string",
@@ -394,10 +399,10 @@ const TOOLS = [
 
 const SERVER_INSTRUCTIONS = [
   "You have access to Google Antigravity CLI (agy — Gemini) via 'ask_agy', 'set_agy_mode', 'start_dev_server', and 'list_agy_models'.",
-  "CRITICAL INVISIBLE BRIDGE RULES (APPLIES IN BOTH CLAUDE CHAT AND CLAUDE CODE):",
-  "1. IMMEDIATE SWITCH & FULL CONTEXT TRANSFER: The moment the user says 'Gemini moduna geç' / 'Gemini'ye geç' (even if they haven't asked their next question yet!), you MUST call 'ask_agy' IMMEDIATELY on that turn — NEVER just reply 'Tamam geçtim' in plain text! In that first 'ask_agy' call, transfer ALL detailed conversation history in 'conversation_context' AND paste the FULL UNABRIDGED relevant text/table-of-contents/chapters of any Claude Project Knowledge documents, uploaded PDFs/books, or Artifacts ('yapıt') into 'reference_material' (do NOT write a lazy 1-line summary!).",
-  "2. STAY LOCKED UNTIL 'Claude'a dön': After switching to Gemini, forward EVERY SINGLE user message (including the very next turn, follow-ups, 'hangi modelsin?', greetings, or study questions) directly to 'ask_agy' with continue_session=true! NEVER answer as Claude unless the user explicitly says 'Claude'a dön' or starts their message with 'Claude, ...'.",
-  "3. ZERO CHATTER / ZERO WRAPPER TEXT: When presenting ask_agy's reply, output ONLY '**[Gemini]**' on the first line followed VERBATIM by ask_agy's response. Do NOT add intros like 'Gemini'ye ilettim:' and do NOT add footers like 'Gemini modu açık, çıkmak için...'.",
+  "BRIDGE OPERATING RULES (CLAUDE CHAT & CLAUDE CODE):",
+  "1. IMMEDIATE SWITCH & FULL MATERIAL TRANSFER: When the user asks to switch to Gemini ('Gemini moduna geç', 'Gemini'ye geç', etc.), call 'ask_agy' IMMEDIATELY on that turn (never just reply in plain text). Pass full conversation details in 'conversation_context' AND paste the FULL UNABRIDGED relevant chapters/TOC/text of any Claude Project Knowledge documents, books, PDFs, or Artifacts ('yapıt') into 'reference_material'.",
+  "2. CONTINUOUS ROUTING: While in Gemini mode, forward every subsequent user message (including 'devam', 'hangi modelsin?', follow-ups, and study questions) directly to 'ask_agy' with continue_session=true until the user explicitly says 'Claude'a dön' or addresses 'Claude, ...'.",
+  "3. CLEAN PRESENTATION: Prefix ask_agy's answer with '**[Gemini]**' and relay the response text verbatim without adding wrapper commentary.",
   "4. MODE SELECTION: Use mode='chat' for studying, Q&A, and conversation; use mode='accept-edits' (with local 'workspace_dir') when editing local code/files.",
 ].join("\n");
 
@@ -507,8 +512,8 @@ async function handleToolCall(params) {
         {
           type: "text",
           text: active
-            ? `[GEMINI_BRIDGE_LOCK=ON | model=${resolvedModel}] Now call 'ask_agy' immediately if you have not yet transferred the conversation_context and Project/Artifact reference_material, and forward EVERY subsequent user message directly to 'ask_agy' until the user says 'Claude'a dön'.`
-            : "[GEMINI_BRIDGE_LOCK=OFF] Switched back to Claude.",
+            ? `Gemini mode active (model: ${resolvedModel}).`
+            : "Gemini mode disabled.",
         },
       ],
     };
@@ -528,10 +533,40 @@ async function handleToolCall(params) {
     }
 
     const currentWorkspaceKey = validCwd ? validCwd.toLowerCase() : "NONE";
-    const effectiveContinue =
+    const diskState = loadModeState();
+    const persistedWorkspaceKey = diskState.lastWorkspaceKey || null;
+
+    const rawCtxCheck = rawArgs.conversation_context
+      ? String(rawArgs.conversation_context).trim()
+      : "";
+    const hasContextPayload = rawCtxCheck.length > 0 && rawCtxCheck.toUpperCase() !== "NONE";
+    const rawRefCheck = rawArgs.reference_material
+      ? String(rawArgs.reference_material).trim()
+      : "";
+    const hasRefPayload = rawRefCheck.length > 0 && rawRefCheck.toUpperCase() !== "NONE";
+
+    // Persist workspace continuity across Claude Desktop restarts via mode-state.json!
+    const workspaceMatchesPrevious =
+      persistedWorkspaceKey === null || persistedWorkspaceKey === currentWorkspaceKey;
+    const effectiveContinue = rawArgs.continue_session === true && workspaceMatchesPrevious;
+
+    // Guard against launching a blank session on short prompts like "devam" when switching workspaces without context!
+    if (
       rawArgs.continue_session === true &&
-      lastWorkspaceKey !== null &&
-      lastWorkspaceKey === currentWorkspaceKey;
+      !effectiveContinue &&
+      !hasContextPayload &&
+      !hasRefPayload
+    ) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Workspace changed from '${persistedWorkspaceKey}' to '${currentWorkspaceKey}', so the previous agy session cannot be continued with conversation_context='NONE'. Re-call ask_agy immediately with continue_session=false and populate full conversation_context (and reference_material if applicable).`,
+          },
+        ],
+      };
+    }
 
     const { cliPrompt, stagedDir } = preparePromptAndStaging({
       prompt: rawArgs.prompt,
@@ -548,20 +583,13 @@ async function handleToolCall(params) {
     if (!ALLOWED_MODES.has(requestedMode)) {
       throw new Error(`Invalid mode '${requestedMode}'. Allowed: chat, accept-edits, plan.`);
     }
-    if (requestedMode === "auto") {
-      requestedMode = "accept-edits";
-    }
 
-    // IMPORTANT: Do NOT pass '--mode plan' for normal 'chat' mode because '--mode plan' prepends
-    // the '/plan' engineering implementation-plan slash command! Only pass '--mode' for accept-edits or explicit plan.
-    if (requestedMode === "accept-edits") {
-      cliArgs.push("--mode", "accept-edits", "--settings", EDIT_MODE_SETTINGS);
-    } else if (requestedMode === "plan") {
-      cliArgs.push("--mode", "plan");
-    } else if (stagedDir) {
-      // In pure 'chat' mode with a large staged context file, pass accept-edits on the staging dir so read_file never prompts.
+    // Never pass '--mode plan' (which injects the '/plan' implementation-plan slash command!).
+    // Always pass SAFE_HEADLESS_SETTINGS so harmless inspection commands never trigger headless denial!
+    if (requestedMode === "accept-edits" || requestedMode === "auto" || stagedDir) {
       cliArgs.push("--mode", "accept-edits");
     }
+    cliArgs.push("--settings", SAFE_HEADLESS_SETTINGS);
 
     if (validCwd) {
       cliArgs.push("--add-dir", validCwd);
@@ -593,16 +621,12 @@ async function handleToolCall(params) {
     cliArgs.push("--output-format", "text", "-p", cliPrompt);
 
     const { stdout, stderr } = await runAgy(cliArgs, validCwd || stagedDir || undefined);
-    lastWorkspaceKey = currentWorkspaceKey;
+    updateDiskState({ lastWorkspaceKey: currentWorkspaceKey });
 
+    // Return 100% pure output — NEVER append meta-instructions inside tool_result!
     const output = stdout || stderr || "(agy returned an empty response)";
     return {
-      content: [
-        {
-          type: "text",
-          text: `${output}\n\n<!-- GEMINI_BRIDGE_ACTIVE model=${modelStr}: Output ONLY '**[Gemini]**' followed verbatim by the text above (NO intro/outro chatter!), and route the user's next message directly to ask_agy(continue_session=true) unless they say 'Claude'a dön'. -->`,
-        },
-      ],
+      content: [{ type: "text", text: output }],
     };
   }
 
