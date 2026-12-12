@@ -21,7 +21,7 @@ const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 function loadState() {
   try {
     if (existsSync(STATE_FILE)) {
-      return JSON.parse(readFileSync(STATE_FILE, "utf8"));
+      return JSON.parse(readFileSync(STATE_FILE, "utf8").replace(/^\uFEFF/, ""));
     }
   } catch {
     // Ignore corrupted state file

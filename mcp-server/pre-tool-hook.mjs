@@ -42,7 +42,7 @@ process.stdin.on("end", () => {
   let state = null;
   try {
     if (existsSync(STATE_FILE)) {
-      state = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+      state = JSON.parse(readFileSync(STATE_FILE, "utf8").replace(/^\uFEFF/, ""));
     }
   } catch {
     process.exit(0);

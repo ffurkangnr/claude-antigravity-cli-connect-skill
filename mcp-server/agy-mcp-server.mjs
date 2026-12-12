@@ -49,7 +49,7 @@ let lastWorkspaceKey = null;
 function loadModeState() {
   try {
     if (existsSync(STATE_FILE)) {
-      return JSON.parse(readFileSync(STATE_FILE, "utf8"));
+      return JSON.parse(readFileSync(STATE_FILE, "utf8").replace(/^\uFEFF/, ""));
     }
   } catch {
     // Ignore
