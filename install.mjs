@@ -217,8 +217,8 @@ try {
 const testReq =
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n';
 const smoke = spawnSync(nodeExe, [targetServerPath], { input: testReq, encoding: "utf8" });
-if (smoke.status === 0 && smoke.stdout.includes('"2.0.0"')) {
-  console.log("\n✅ Bridge v2.0.0 verified! Fully Quit (File -> Exit) and reopen Claude Desktop to activate.");
+if (smoke.status === 0 && smoke.stdout.includes('"agy-cli-mcp"')) {
+  console.log("\n✅ Bridge v2.1.0 verified! Fully Quit (File -> Exit) and reopen Claude Desktop to activate.");
 } else {
   console.error("\n⚠️ Self-test warning:", smoke.stderr || smoke.stdout);
 }

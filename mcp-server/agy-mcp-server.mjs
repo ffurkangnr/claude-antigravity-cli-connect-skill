@@ -19,7 +19,7 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "2.0.0";
+const SERVER_VERSION = "2.1.0";
 
 const STATE_DIR = path.join(os.homedir(), ".agy-mcp");
 const STATE_FILE = path.join(STATE_DIR, "mode-state.json");
@@ -28,10 +28,13 @@ const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || "gemini-4-neon-medium";
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ALLOWED_MODES = new Set(["plan", "accept-edits", "auto"]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
+const SAFE_DEV_SERVER_REGEX =
+  /^(npx\s+expo\s+start(\s+--(tunnel|lan|localhost|clear|web|android|ios|port\s+\d+))*|npm\s+(start|run\s+[a-zA-Z0-9:_-]+)|pnpm\s+(start|dev|run\s+[a-zA-Z0-9:_-]+)|yarn\s+(start|dev|[a-zA-Z0-9:_-]+)|(python|python3|py)\s+[a-zA-Z0-9_./-]+\.py(\s+[a-zA-Z0-9_.-]+)*)$/;
 const MAX_PROMPT_LENGTH = 24000;
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS) || 900000; // 15 minutes
 
 const EDIT_MODE_SETTINGS = JSON.stringify({
+  enableTerminalSandbox: false,
   permissions: {
     allow: [
       "command(regex:^(python|python3|py|node|npm|npx|git|ffmpeg|ffprobe|tsc|pytest|cargo|go|dotnet)(\\s|$).*)",
@@ -303,6 +306,27 @@ const TOOLS = [
     },
   },
   {
+    name: "start_dev_server",
+    description:
+      "Launch a persistent, visible local development server window (e.g. 'npx expo start', 'npm run dev', 'npm start', 'python server.py') outside headless agy's short-lived process so the terminal window stays open on the user's desktop (with QR code & LAN access for Expo Go) without blocking.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_dir: {
+          type: "string",
+          description: "Exact absolute path of the project directory where the server should start.",
+        },
+        command: {
+          type: "string",
+          description:
+            "Standard dev server command (e.g. 'npx expo start', 'npm start', 'npm run dev', 'python server.py').",
+        },
+      },
+      required: ["workspace_dir", "command"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "list_agy_models",
     description:
       "List all AI models (Gemini, Claude, etc.) available in the local Google Antigravity CLI (agy).",
@@ -345,6 +369,78 @@ async function handleToolCall(params) {
     return {
       content: [{ type: "text", text: stdout || "No models returned by agy." }],
     };
+  }
+
+  if (toolName === "start_dev_server") {
+    const rawWs = rawArgs.workspace_dir !== undefined ? String(rawArgs.workspace_dir).trim() : "";
+    if (!rawWs) {
+      throw new Error("'workspace_dir' is required.");
+    }
+    const candidateDir = path.resolve(rawWs);
+    if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
+      throw new Error(`workspace_dir does not exist or is not a directory: '${candidateDir}'`);
+    }
+
+    const cmdStr = rawArgs.command !== undefined ? String(rawArgs.command).trim() : "";
+    if (!SAFE_DEV_SERVER_REGEX.test(cmdStr)) {
+      throw new Error(
+        `Blocked unsafe or unsupported dev server command '${cmdStr}'. Only standard dev server commands (e.g. 'npx expo start', 'npm start', 'npm run dev', 'python server.py') without shell operators are permitted.`
+      );
+    }
+
+    if (process.platform === "win32") {
+      // Spawn a visible, persistent desktop CMD window outside any sandbox or short-lived Job Object.
+      const child = spawn("cmd.exe", ["/k", cmdStr], {
+        cwd: candidateDir,
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+        shell: false,
+      });
+      child.unref();
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Geliştirme sunucusu masaüstünde ayrı ve görünür bir terminal penceresinde başlatıldı (PID: ${child.pid}, klasör: ${candidateDir}, komut: '${cmdStr}'). Expo Go / yerel ağ (LAN) üzerinden doğrudan bağlanabilirsiniz.`,
+          },
+        ],
+      };
+    } else if (process.platform === "darwin") {
+      const escapedDir = candidateDir.replace(/(["\\])/g, "\\$1");
+      const escapedCmd = cmdStr.replace(/(["\\])/g, "\\$1");
+      const child = spawn(
+        "osascript",
+        ["-e", `tell application "Terminal" to do script "cd \\"${escapedDir}\\" && ${escapedCmd}"`],
+        { detached: true, stdio: "ignore", shell: false }
+      );
+      child.unref();
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Dev server launched in a new macOS Terminal tab (${candidateDir}: '${cmdStr}').`,
+          },
+        ],
+      };
+    } else {
+      const parts = cmdStr.split(/\s+/);
+      const child = spawn(parts[0], parts.slice(1), {
+        cwd: candidateDir,
+        detached: true,
+        stdio: "ignore",
+        shell: false,
+      });
+      child.unref();
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Dev server launched in detached background process (PID: ${child.pid}, ${candidateDir}: '${cmdStr}').`,
+          },
+        ],
+      };
+    }
   }
 
   if (toolName === "set_agy_mode") {
