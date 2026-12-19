@@ -21,7 +21,7 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "agy-cli-mcp";
-const SERVER_VERSION = "2.3.0";
+const SERVER_VERSION = "2.3.1";
 
 const STATE_DIR = path.join(os.homedir(), ".agy-mcp");
 const STATE_FILE = path.join(STATE_DIR, "mode-state.json");
@@ -81,9 +81,17 @@ function updateDiskState(patch) {
 function saveModeState(active, model) {
   const state = loadModeState();
   const nextModel = model || state.global?.model || DEFAULT_MODEL;
-  updateDiskState({
-    global: { active: false, model: nextModel },
-  });
+  const patch = { global: { active: false, model: nextModel } };
+  if (!active) {
+    // Turning Gemini mode OFF must release the lock for every session, otherwise the
+    // PreToolUse hook keeps blocking Claude's own tools.
+    const sessions = state.sessions || {};
+    for (const k of Object.keys(sessions)) {
+      sessions[k] = { ...sessions[k], active: false };
+    }
+    patch.sessions = sessions;
+  }
+  updateDiskState(patch);
 }
 
 function normalizeModelInput(rawModel) {

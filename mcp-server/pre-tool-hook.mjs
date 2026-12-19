@@ -17,6 +17,7 @@ const ALLOWED_TOOL_PATTERNS = [
   /^mcp__antigravity-gemini__/,
   /^mcp__ccd_turn__/,
   /^ToolSearch$/,
+  /^Skill$/,
 ];
 
 let rawInput = "";

@@ -70,6 +70,13 @@ function parseFuzzyModel(text, fallbackModel) {
 function detectSwitchIntent(promptText) {
   const p = promptText.trim();
   const lower = p.toLowerCase();
+  // Normalize apostrophes and Turkish chars so "claude a dön", "Claude'a dön", "claudea don" all match
+  const norm = lower
+    .replace(/[’'`´]/g, "")
+    .replace(/ö/g, "o").replace(/ç/g, "c").replace(/ş/g, "s").replace(/ı/g, "i").replace(/ğ/g, "g").replace(/ü/g, "u");
+  if (/claude\s*(a|ya|ye)?\s*(don|gec)/.test(norm) || /gemini\s*(modundan\s*cik|modunu\s*kapat|kapat)/.test(norm) || /switch\s+(back\s+)?to\s+claude|exit\s+gemini/.test(norm)) {
+    return { action: "disable" };
+  }
 
   // Explicit switch BACK to Claude
   if (
